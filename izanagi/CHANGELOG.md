@@ -65,6 +65,13 @@ changed in this session.
   in package metadata).
 
 ### Fixed
+- **`Save::write` no longer truncates the existing save in place**
+  (`save.rs`) — the payload now goes to a temporary sibling file, is
+  flushed and synced, and is then renamed over the target, preserving the
+  existing save's permissions. A failed write before the rename leaves the
+  previous save untouched. The public API and byte format are unchanged;
+  a regression test uses a hard link to prove replacement rather than
+  in-place mutation.
 - **`World`'s per-component storage used `HashMap<u32, T>`, giving
   non-deterministic iteration order** (`ecs.rs`) — `query`/`for_each`/etc.
   iterate this map directly, so the entity visit order any game system saw
