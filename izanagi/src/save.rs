@@ -14,20 +14,82 @@
 //! ```
 
 use crate::error::{Error, Result};
-use std::fs;
-use std::path::Path;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 const MAGIC: [u8; 4] = *b"IZAN";
+const TEMP_WRITE_ATTEMPTS: usize = 1024;
+
+fn temporary_save_path(path: &Path, attempt: usize) -> PathBuf {
+    let mut candidate = path.as_os_str().to_os_string();
+    if attempt == 0 {
+        candidate.push(".tmp");
+    } else {
+        candidate.push(format!(".tmp{attempt}"));
+    }
+    PathBuf::from(candidate)
+}
+
+fn write_temp_file(
+    path: &Path,
+    bytes: &[u8],
+    permissions: Option<&fs::Permissions>,
+) -> Result<PathBuf> {
+    for attempt in 0..TEMP_WRITE_ATTEMPTS {
+        let temp = temporary_save_path(path, attempt);
+        let mut file = match OpenOptions::new().write(true).create_new(true).open(&temp) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let mut write_result = match permissions {
+            Some(permissions) => fs::set_permissions(&temp, permissions.clone()),
+            None => Ok(()),
+        };
+        if write_result.is_ok() {
+            write_result = file.write_all(bytes);
+        }
+        if write_result.is_ok() {
+            write_result = file.sync_all();
+        }
+        drop(file);
+        if let Err(error) = write_result {
+            let _ = fs::remove_file(&temp);
+            return Err(error.into());
+        }
+        return Ok(temp);
+    }
+    Err(Error::Io(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!("could not allocate a temporary save path after {TEMP_WRITE_ATTEMPTS} attempts"),
+    )))
+}
 
 /// Simple versioned save file.
 pub struct Save;
 
 impl Save {
     /// Write a save at `path` with an explicit schema `version`.
+    ///
+    /// The payload is written to a temporary sibling and renamed over `path`;
+    /// a failure before the rename leaves the previous save untouched. An
+    /// existing save's permissions are carried to its replacement.
     pub fn write(path: impl AsRef<Path>, version: u16, data: &[u8]) -> Result<()> {
+        let path = path.as_ref();
+        let existing_permissions = match fs::metadata(path) {
+            Ok(metadata) => Some(metadata.permissions()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
         // Delegates to `encode` so the wire layout exists in exactly one
         // place — the byte-pinned test covers files and memory identically.
-        fs::write(path, Self::encode(version, data))?;
+        let bytes = Self::encode(version, data);
+        let temp = write_temp_file(path, &bytes, existing_permissions.as_ref())?;
+        if let Err(error) = fs::rename(&temp, path) {
+            let _ = fs::remove_file(&temp);
+            return Err(error.into());
+        }
         Ok(())
     }
 
@@ -149,6 +211,36 @@ mod tests {
         let (v, d) = Save::parse(&enc).unwrap();
         assert_eq!(v, 0x0102);
         assert_eq!(d, b"AB");
+    }
+
+    #[test]
+    fn write_replaces_instead_of_mutating_the_existing_save() {
+        let dir =
+            std::env::temp_dir().join(format!("izanagi_save_replace_probe_{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("save.dat");
+        let shadow = dir.join("shadow.dat");
+        Save::write(&path, 1, b"old").unwrap();
+        std::fs::hard_link(&path, &shadow).unwrap();
+        Save::write(&path, 2, b"new").unwrap();
+        assert_eq!(std::fs::read(&shadow).unwrap(), Save::encode(1, b"old"));
+        assert_eq!(std::fs::read(&path).unwrap(), Save::encode(2, b"new"));
+        let entries = std::fs::read_dir(&dir).unwrap().count();
+        assert_eq!(entries, 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn failed_replacement_removes_the_temporary_file() {
+        let dir = std::env::temp_dir()
+            .join(format!("izanagi_save_failed_replace_probe_{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let target = dir.join("save.dat");
+        std::fs::create_dir(&target).unwrap();
+        assert!(Save::write(&target, 1, b"new").is_err());
+        let entries = std::fs::read_dir(&dir).unwrap().count();
+        assert_eq!(entries, 1);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
