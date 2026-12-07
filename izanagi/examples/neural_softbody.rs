@@ -2,8 +2,9 @@
 //! strain-feedback controller.
 //!
 //! Each muscle strain is one network input and that muscle's actuator is the
-//! corresponding output. A stretched muscle contracts; a compressed muscle
-//! relaxes while the lattice lands on a frictioned static floor. The example
+//! corresponding output, with contact-normal input adding contraction after
+//! floor contact. A stretched muscle contracts; a compressed muscle relaxes
+//! while the lattice lands on a frictioned static floor. The example
 //! is deterministic per machine because integration uses a scripted fixed
 //! timestep, and it exits headlessly after 180 frames.
 
@@ -11,10 +12,13 @@ use izanagi::softbody::{Activation, CollisionPlane, NeuralLayer, NeuralNetwork, 
 use izanagi::{Color, Engine, Vec2};
 
 fn strain_feedback_policy(muscles: usize) -> NeuralNetwork {
-    let inputs = 4 + muscles;
+    let inputs = 7 + muscles;
     let mut weights = vec![0.0; inputs * muscles];
     for muscle in 0..muscles {
-        weights[muscle * inputs + 4 + muscle] = 1.0;
+        // Contact normal y is sensor 6; floor contact (normal y = -1) adds a
+        // positive contraction bias through this negative weight.
+        weights[muscle * inputs + 6] = -0.5;
+        weights[muscle * inputs + 7 + muscle] = 1.0;
     }
     let layer = NeuralLayer::new(inputs, muscles, &weights, &vec![0.0; muscles], Activation::Tanh)
         .expect("demo policy shape is valid");
@@ -40,8 +44,12 @@ fn main() {
                 e.render.resize(640, 480);
                 e.render.set_clear(Color::rgb8(7, 8, 18));
             }
-            let accepted =
-                body.step_with_policy_and_colliders(&policy, 1.0 / 120.0, gravity, &[floor]);
+            let accepted = body.step_with_contact_policy_and_colliders(
+                &policy,
+                1.0 / 120.0,
+                gravity,
+                &[floor],
+            );
             assert!(accepted);
 
             e.render.line(

@@ -20,7 +20,11 @@ changed in this session.
   floors, walls and slopes with inelastic normal response and tangential
   friction through `step_with_colliders` and
   `step_with_policy_and_colliders`; the legacy methods remain unchanged for
-  empty collision lists. Includes `examples/neural_softbody.rs`.
+  empty collision lists. Optional contact-aware sensing and actuation
+  (`sense_with_contacts`, `actuate_with_contacts`,
+  `step_with_contact_policy_and_colliders`) use a `(7 + muscle_count)`-input
+  policy contract while preserving the original sensor layout. Includes
+  `examples/neural_softbody.rs`.
 - **`physics` module** — gravity and rigid-body-lite AABB physics
   (`Body`, `Physics`): world and per-body gravity, semi-implicit Euler
   integration, minimum-translation resolution with restitution and

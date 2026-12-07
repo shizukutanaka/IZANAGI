@@ -7785,3 +7785,26 @@ closed-loop soft-body hash に到達することを確認。
 4→2、pinned particle 例外、空 collision list と legacy step の bit一致、
 collision あり closed-loop の独立2実行 bit一致、`DetHash` golden、両 example
 で lattice が床を貫通しないことを確認。
+
+
+## 第430次：接触感覚 — contact-aware neural actuation
+
+第429次で軟体は床・壁・斜面に接するようになったが、controller が受け取る
+sensor は centroid/velocity/strain だけで、接地したかどうかを区別できなかっ
+た。歩行・跳躍・這行のような接触駆動の運動では、接触こそ最も重要な入力
+なので、最小の拡張として contact-aware sensor layout を追加した。
+
+- 既存 `(4+m) inputs → m outputs` contract は変更しない。新しい opt-in
+  layout は centroid x/y、mean velocity x/y、接触粒子割合、平均接触法線
+  x/y、各 muscle strain の `(7+m) inputs`。
+- 接触判定は hidden state にしない。現在位置と呼び出し時の plane slice から
+  純粋に計算し、signed distance が Q16.16 の 1 量子以下なら接触とみなす。
+  斜面 normal の normalize 丸めを吸収する最小の deterministic tolerance で、
+  gameplay tuning parameter は増やさない。
+- 複数 plane に触れる corner では particle-plane touch ごとの法線を算術平均
+  し、接触粒子割合は unique particle 基準にする。engine 側も同じ layout を
+  f32 で提供し、example は床接触で筋収縮を強める policy に更新した。
+
+**検証**: 接触割合 1/2・法線・1量子 tolerance・strain の offset、policy
+shape 拒否の非破壊性、接触割合からの actuation、contact-aware closed-loop
+独立2実行 bit一致、既存 `(4+m)` sensor width 不変、両 example の再現性。
