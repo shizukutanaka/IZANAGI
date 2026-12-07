@@ -2,15 +2,16 @@
 //! strain-feedback controller.
 //!
 //! Each muscle strain is one network input and that muscle's actuator is the
-//! corresponding output, with endpoint contact-normal input adding contraction after
-//! local floor or post contact. A stretched muscle contracts; a compressed muscle relaxes
-//! while the lattice lands on a frictioned static floor. The example
+//! corresponding output, with endpoint contact-normal input adding contraction
+//! after local floor, post or capsule-rail contact. A stretched muscle
+//! contracts; a compressed muscle relaxes while the lattice lands on
+//! frictioned static geometry. The example
 //! is deterministic per machine because integration uses a scripted fixed
 //! timestep, and it exits headlessly after 180 frames.
 
 use izanagi::softbody::{
-    Activation, CollisionCircle, CollisionPlane, CollisionShape, NeuralLayer, NeuralNetwork,
-    SoftBody,
+    Activation, CollisionCapsule, CollisionCircle, CollisionPlane, CollisionShape, NeuralLayer,
+    NeuralNetwork, SoftBody,
 };
 use izanagi::{Color, Engine, Vec2};
 
@@ -37,7 +38,13 @@ fn main() {
         .expect("floor plane is valid");
     let post =
         CollisionCircle::new(Vec2::new(98.0, 170.0), 20.0, 0.45).expect("post circle is valid");
-    let shapes = [CollisionShape::from(floor), CollisionShape::from(post)];
+    let rail = CollisionCapsule::new(Vec2::new(24.0, 150.0), Vec2::new(172.0, 150.0), 6.0, 0.3)
+        .expect("capsule rail is valid");
+    let shapes = [
+        CollisionShape::from(floor),
+        CollisionShape::from(post),
+        CollisionShape::from(rail),
+    ];
     let initial_center = body.center();
     let initial_fingerprint = body
         .positions()
@@ -73,6 +80,22 @@ fn main() {
                 post.radius(),
                 Color::rgb8(120, 96, 150),
             );
+            e.render.line(
+                80.0 + rail.a().x,
+                50.0 + rail.a().y,
+                80.0 + rail.b().x,
+                50.0 + rail.b().y,
+                rail.radius() * 2.0,
+                Color::rgb8(92, 132, 150),
+            );
+            for endpoint in [rail.a(), rail.b()] {
+                e.render.circle(
+                    80.0 + endpoint.x,
+                    50.0 + endpoint.y,
+                    rail.radius(),
+                    Color::rgb8(92, 132, 150),
+                );
+            }
             let positions = body.positions();
             for muscle in body.muscles() {
                 let a = positions[muscle.a];
@@ -117,6 +140,14 @@ fn main() {
             .iter()
             .all(|&p| (p - post.center()).len() >= post.radius() - 0.1),
         "lattice penetrated the rounded post"
+    );
+    assert!(
+        body.positions().iter().all(|&p| {
+            let clamped_x = p.x.clamp(rail.a().x, rail.b().x);
+            let closest = Vec2::new(clamped_x, rail.a().y);
+            (p - closest).len() >= rail.radius() - 0.1
+        }),
+        "lattice penetrated the capsule rail"
     );
     println!(
         "neural soft-body ok: particles={} muscles={} center=({:.2}, {:.2})",

@@ -117,7 +117,7 @@ sequences. No window system required.
 | `math` | `Vec2`, `Vec3`, `Mat3`, `Rect` with operator overloads |
 | `collide` | AABB, swept AABB, ray, circle |
 | `physics` | `Body`, `Physics` — gravity, rigid-body-lite AABB response |
-| `softbody` | `SoftBody`, `Muscle`, `CollisionPlane`, `CollisionCircle`, `CollisionShape`, fixed-width contact-aware and per-muscle tactile neural actuation for mass-spring bodies |
+| `softbody` | `SoftBody`, `Muscle`, `CollisionPlane`, `CollisionCircle`, `CollisionCapsule`, `CollisionShape`, fixed-width contact-aware and per-muscle tactile neural actuation for mass-spring bodies |
 | `ease` | linear, quad, cubic, back, elastic, bounce, smoothstep |
 | `rng` | xorshift64, deterministic |
 | `save` | versioned binary save format |

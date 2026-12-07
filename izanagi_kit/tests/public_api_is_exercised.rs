@@ -714,8 +714,8 @@ fn the_public_api_surface_is_pinned() {
         h.write_u8(0);
     }
     let actual = h.finish();
-    const PINNED_COUNT: usize = 19164;
-    const PINNED_HASH: u64 = 0x3c0d_b982_8ca2_c94e;
+    const PINNED_COUNT: usize = 19171;
+    const PINNED_HASH: u64 = 0xd6dd_3c51_681d_533a;
     if lines.len() != PINNED_COUNT || actual != PINNED_HASH {
         for line in &lines {
             eprintln!("surface| {line}");

@@ -12,7 +12,8 @@
 //! order. A valid policy has `4 + muscle_count` inputs and `muscle_count`
 //! tanh-like outputs. Positive output contracts a muscle; negative output
 //! relaxes it. Static [`CollisionPlane`] half-spaces provide floors, walls
-//! and slopes, while [`CollisionCircle`] adds rounded solid obstacles; mixed
+//! and slopes, while [`CollisionCircle`] covers solid disks and
+//! [`CollisionCapsule`] covers finite rods and rounded platforms; mixed
 //! environments use [`CollisionShape`]. Contact-aware control is opt-in through
 //! [`SoftBody::sense_with_contacts`]
 //! and [`SoftBody::actuate_with_contacts`], leaving the original sensor width
@@ -296,14 +297,77 @@ impl CollisionCircle {
     }
 }
 
-/// A static collision shape in a mixed soft-body environment: either a plane
-/// or a solid circle. Input slice order is the collision resolution order.
+/// A static solid capsule collider for soft-body particles.
+///
+/// The capsule is the swept disk of radius `radius` along the segment from
+/// endpoint `a` to endpoint `b`. Its outward direction from the closest point
+/// on that center segment is free space. Penetrating particles are projected
+/// along that direction, inward normal velocity is removed, and tangential
+/// velocity is scaled by `1 − friction`. Coincident endpoints are allowed and
+/// behave like a disk; when the contact direction is geometrically degenerate,
+/// the deterministic fallback is `+x`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CollisionCapsule {
+    a: Vec2,
+    b: Vec2,
+    radius: f32,
+    friction: f32,
+}
+
+impl CollisionCapsule {
+    /// Construct a capsule, or return `None` for a non-positive/non-finite
+    /// radius or non-finite endpoints/friction. `friction` is clamped to
+    /// `[0, 1]`.
+    pub fn new(a: Vec2, b: Vec2, radius: f32, friction: f32) -> Option<CollisionCapsule> {
+        if radius <= 0.0
+            || !radius.is_finite()
+            || !a.x.is_finite()
+            || !a.y.is_finite()
+            || !b.x.is_finite()
+            || !b.y.is_finite()
+            || !friction.is_finite()
+        {
+            return None;
+        }
+        Some(CollisionCapsule {
+            a,
+            b,
+            radius,
+            friction: friction.clamp(0.0, 1.0),
+        })
+    }
+
+    /// First center-segment endpoint.
+    pub fn a(&self) -> Vec2 {
+        self.a
+    }
+
+    /// Second center-segment endpoint.
+    pub fn b(&self) -> Vec2 {
+        self.b
+    }
+
+    /// Swept solid radius around the center segment.
+    pub fn radius(&self) -> f32 {
+        self.radius
+    }
+
+    /// Tangential velocity fraction removed on contact, in `[0, 1]`.
+    pub fn friction(&self) -> f32 {
+        self.friction
+    }
+}
+
+/// A static collision shape in a mixed soft-body environment. Input slice
+/// order is the collision resolution order.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum CollisionShape {
     /// Static half-space such as a floor, wall or slope.
     Plane(CollisionPlane),
     /// Static solid disk such as a post, rock or rounded obstacle.
     Circle(CollisionCircle),
+    /// Static solid swept disk such as a finite rod or rounded platform.
+    Capsule(CollisionCapsule),
 }
 
 impl From<CollisionPlane> for CollisionShape {
@@ -315,6 +379,12 @@ impl From<CollisionPlane> for CollisionShape {
 impl From<CollisionCircle> for CollisionShape {
     fn from(circle: CollisionCircle) -> CollisionShape {
         CollisionShape::Circle(circle)
+    }
+}
+
+impl From<CollisionCapsule> for CollisionShape {
+    fn from(capsule: CollisionCapsule) -> CollisionShape {
+        CollisionShape::Capsule(capsule)
     }
 }
 
@@ -612,8 +682,8 @@ impl SoftBody {
 
     /// Contact-aware sensor vector for mixed collision shapes, using the same
     /// `(7 + muscle_count)` layout as [`SoftBody::sense_with_contacts`].
-    /// Plane contacts use the plane normal; circle contacts use the outward
-    /// radial normal at the touching particle.
+    /// Plane contacts use the plane normal; circle and capsule contacts use the
+    /// outward contact normal at the touching particle.
     pub fn sense_with_shapes(&self, shapes: &[CollisionShape]) -> Vec<f32> {
         let (contact_fraction, contact_normal) = self.contact_summary_shapes(shapes);
         self.contact_sensor_vec(contact_fraction, contact_normal)
@@ -1025,10 +1095,30 @@ fn circle_contact(circle: CollisionCircle, pos: Vec2) -> (f32, Vec2) {
     (signed, normal)
 }
 
+fn capsule_contact(capsule: CollisionCapsule, pos: Vec2) -> (f32, Vec2) {
+    let segment = capsule.b - capsule.a;
+    let len_sq = segment.len_sq();
+    let closest = if len_sq <= 1e-12 {
+        capsule.a
+    } else {
+        let t = ((pos - capsule.a).dot(segment) / len_sq).clamp(0.0, 1.0);
+        capsule.a + segment * t
+    };
+    let delta = pos - closest;
+    let signed = delta.len() - capsule.radius;
+    let normal = if delta.len_sq() > 1e-12 {
+        delta.normalize()
+    } else {
+        Vec2::X
+    };
+    (signed, normal)
+}
+
 fn shape_contact(shape: CollisionShape, pos: Vec2) -> (f32, Vec2) {
     match shape {
         CollisionShape::Plane(plane) => ((pos - plane.point).dot(plane.normal), plane.normal),
         CollisionShape::Circle(circle) => circle_contact(circle, pos),
+        CollisionShape::Capsule(capsule) => capsule_contact(capsule, pos),
     }
 }
 
@@ -1036,6 +1126,7 @@ fn shape_friction(shape: CollisionShape) -> f32 {
     match shape {
         CollisionShape::Plane(plane) => plane.friction,
         CollisionShape::Circle(circle) => circle.friction,
+        CollisionShape::Capsule(capsule) => capsule.friction,
     }
 }
 
@@ -1403,6 +1494,108 @@ mod tests {
     }
 
     #[test]
+    fn collision_capsule_validates_radius_and_clamps_friction() {
+        let capsule = CollisionCapsule::new(Vec2::new(1.0, 2.0), Vec2::new(5.0, 2.0), 2.0, 8.0)
+            .expect("capsule");
+        assert_eq!(capsule.a(), Vec2::new(1.0, 2.0));
+        assert_eq!(capsule.b(), Vec2::new(5.0, 2.0));
+        assert_eq!(capsule.radius(), 2.0);
+        assert_eq!(capsule.friction(), 1.0);
+        assert!(CollisionCapsule::new(Vec2::ZERO, Vec2::X, 0.0, 0.0).is_none());
+        assert!(CollisionCapsule::new(Vec2::ZERO, Vec2::X, -1.0, 0.0).is_none());
+        assert!(CollisionCapsule::new(Vec2::ZERO, Vec2::X, f32::NAN, 0.0).is_none());
+        assert!(CollisionCapsule::new(Vec2::new(f32::NAN, 0.0), Vec2::X, 1.0, 0.0).is_none());
+        let frictionless = CollisionCapsule::new(Vec2::ZERO, Vec2::X, 1.0, -2.0).expect("clamps");
+        assert_eq!(frictionless.friction(), 0.0);
+    }
+
+    #[test]
+    fn capsule_collision_projects_perpendicular_from_segment() {
+        let capsule = CollisionCapsule::new(Vec2::new(2.0, 5.0), Vec2::new(8.0, 5.0), 2.0, 0.0)
+            .expect("capsule");
+        let mut body = SoftBody::new(&[Vec2::new(5.0, 4.0)]);
+        body.step_with_shapes(1.0 / 120.0, Vec2::ZERO, &[CollisionShape::from(capsule)]);
+        assert_eq!(body.position(0), Some(Vec2::new(5.0, 3.0)));
+        assert_eq!(body.velocity(0), Some(Vec2::ZERO));
+    }
+
+    #[test]
+    fn capsule_collision_clamps_closest_point_to_endcap() {
+        let capsule = CollisionCapsule::new(Vec2::new(2.0, 5.0), Vec2::new(8.0, 5.0), 2.0, 0.0)
+            .expect("capsule");
+        let mut body = SoftBody::new(&[Vec2::new(9.0, 5.0)]);
+        body.step_with_shapes(1.0 / 120.0, Vec2::ZERO, &[CollisionShape::from(capsule)]);
+        assert_eq!(body.position(0), Some(Vec2::new(10.0, 5.0)));
+    }
+
+    #[test]
+    fn capsule_centerline_fallback_projects_positive_x() {
+        let capsule = CollisionCapsule::new(Vec2::new(2.0, 5.0), Vec2::new(8.0, 5.0), 2.0, 0.0)
+            .expect("capsule");
+        let mut body = SoftBody::new(&[Vec2::new(5.0, 5.0)]);
+        body.step_with_shapes(1.0 / 120.0, Vec2::ZERO, &[CollisionShape::from(capsule)]);
+        assert_eq!(body.position(0), Some(Vec2::new(7.0, 5.0)));
+    }
+
+    #[test]
+    fn coincident_capsule_endpoints_behave_like_a_disk() {
+        let capsule = CollisionCapsule::new(Vec2::new(5.0, 5.0), Vec2::new(5.0, 5.0), 2.0, 0.0)
+            .expect("capsule");
+        let mut body = SoftBody::new(&[Vec2::new(6.0, 5.0)]);
+        body.step_with_shapes(1.0 / 120.0, Vec2::ZERO, &[CollisionShape::from(capsule)]);
+        assert_eq!(body.position(0), Some(Vec2::new(7.0, 5.0)));
+    }
+
+    #[test]
+    fn capsule_collision_applies_tangential_friction() {
+        let capsule = CollisionCapsule::new(Vec2::new(2.0, 5.0), Vec2::new(8.0, 5.0), 2.0, 0.5)
+            .expect("capsule");
+        let mut body = SoftBody::new(&[Vec2::new(5.0, 4.0)]);
+        body.set_velocity(0, Vec2::new(4.0, 2.0));
+        body.step_with_shapes(1e-6, Vec2::ZERO, &[CollisionShape::from(capsule)]);
+        assert_eq!(body.position(0).expect("particle exists").y, 3.0);
+        let velocity = body.velocity(0).expect("particle exists");
+        assert!((velocity.x - 2.0).abs() < 1e-4, "vx {}", velocity.x);
+        assert!(velocity.y.abs() < 1e-4, "vy {}", velocity.y);
+    }
+
+    #[test]
+    fn capsule_contact_sensing_uses_segment_outward_normal() {
+        let capsule = CollisionCapsule::new(Vec2::new(2.0, 5.0), Vec2::new(8.0, 5.0), 2.0, 0.0)
+            .expect("capsule");
+        let body = SoftBody::new(&[Vec2::new(5.0, 4.0), Vec2::new(20.0, 20.0)]);
+        let shapes = [CollisionShape::from(capsule)];
+        let sense = body.sense_with_shapes(&shapes);
+        assert_eq!(sense.len(), 7);
+        assert_eq!(sense[4], 0.5);
+        assert_eq!(sense[5], 0.0);
+        assert_eq!(sense[6], -1.0);
+    }
+
+    #[test]
+    fn capsule_muscle_contact_sensing_uses_endpoint_normal() {
+        let capsule = CollisionCapsule::new(Vec2::new(2.0, 5.0), Vec2::new(8.0, 5.0), 2.0, 0.0)
+            .expect("capsule");
+        let mut body = SoftBody::new(&[Vec2::new(5.0, 4.0), Vec2::new(20.0, 20.0)]);
+        assert!(body.add_muscle(0, 1, 15.0));
+        let shapes = [CollisionShape::from(capsule)];
+        let sense = body.sense_with_muscle_contacts(&shapes);
+        assert_eq!(sense[8], 0.5);
+        assert_eq!(sense[9], 0.0);
+        assert_eq!(sense[10], -1.0);
+    }
+
+    #[test]
+    fn pinned_particles_ignore_collision_capsules() {
+        let capsule =
+            CollisionCapsule::new(Vec2::ZERO, Vec2::new(4.0, 0.0), 1.0, 0.0).expect("capsule");
+        let mut body = SoftBody::new(&[Vec2::ZERO]);
+        body.pin(0);
+        body.step_with_shapes(1.0 / 120.0, Vec2::ZERO, &[CollisionShape::from(capsule)]);
+        assert_eq!(body.position(0), Some(Vec2::ZERO));
+    }
+
+    #[test]
     fn plane_wrapped_as_shape_matches_plane_step_exactly() {
         let build = || SoftBody::grid(3, 2, 10.0);
         let (mut planes_only, mut mixed) = (build(), build());
@@ -1435,7 +1628,14 @@ mod tests {
         let floor =
             CollisionPlane::new(Vec2::new(0.0, 36.0), Vec2::new(0.0, -1.0), 0.25).expect("floor");
         let post = CollisionCircle::new(Vec2::new(10.0, 24.0), 5.0, 0.5).expect("circle");
-        let shapes = [CollisionShape::from(floor), CollisionShape::from(post)];
+        let rail =
+            CollisionCapsule::new(Vec2::new(5.0, 30.0), Vec2::new(20.0, 30.0), 2.0, 1.0 / 3.0)
+                .expect("capsule");
+        let shapes = [
+            CollisionShape::from(floor),
+            CollisionShape::from(post),
+            CollisionShape::from(rail),
+        ];
         for _ in 0..30 {
             assert!(a.step_with_contact_policy_and_shapes(
                 &policy,
@@ -1545,7 +1745,14 @@ mod tests {
         let floor =
             CollisionPlane::new(Vec2::new(0.0, 36.0), Vec2::new(0.0, -1.0), 0.25).expect("floor");
         let post = CollisionCircle::new(Vec2::new(10.0, 24.0), 5.0, 0.5).expect("circle");
-        let shapes = [CollisionShape::from(floor), CollisionShape::from(post)];
+        let rail =
+            CollisionCapsule::new(Vec2::new(5.0, 30.0), Vec2::new(20.0, 30.0), 2.0, 1.0 / 3.0)
+                .expect("capsule");
+        let shapes = [
+            CollisionShape::from(floor),
+            CollisionShape::from(post),
+            CollisionShape::from(rail),
+        ];
         for _ in 0..30 {
             assert!(a.step_with_muscle_contact_policy_and_shapes(
                 &policy,

@@ -24,9 +24,10 @@ changed in this session.
   (`sense_with_contacts`, `actuate_with_contacts`,
   `step_with_contact_policy_and_colliders`) use a `(7 + muscle_count)`-input
   policy contract while preserving the original sensor layout.
-  `CollisionCircle` and mixed `CollisionShape` slices extend collision response
-  and contact sensing to solid rounded obstacles while plane-only calls remain
-  unchanged. Distributed tactile sensing (`sense_with_muscle_contacts`,
+  `CollisionCircle` and `CollisionCapsule` extend collision response and
+  contact sensing to solid disks, finite rods and rounded platforms, while
+  mixed `CollisionShape` slices keep plane-only calls unchanged.
+  Distributed tactile sensing (`sense_with_muscle_contacts`,
   `actuate_with_muscle_contacts`, `step_with_muscle_contact_policy_and_shapes`)
   adds an opt-in `(7 + 4 × muscle_count)`-input contract with per-muscle strain,
   endpoint contact fraction, and endpoint mean contact normal, so controllers

@@ -1,17 +1,20 @@
 //! Neural soft-body demo: a closed-loop muscle lattice driven by fixed-point
-//! neural inference, colliding deterministically with a static floor and a
-//! rounded obstacle.
+//! neural inference, colliding deterministically with a static floor, a
+//! rounded post and a finite capsule rail.
 //!
 //! The policy is deliberately tiny and inspectable rather than a black-box
 //! checkpoint: each muscle's strain sensor feeds its actuator through one
-//! tanh neuron, with an additional endpoint contact-normal input that makes the lattice
-//! contract after one of its endpoints touches the floor or post. A stretched muscle contracts; a
-//! compressed muscle relaxes. Two independent runs are then compared
+//! tanh neuron, with an additional endpoint contact-normal input that makes
+//! the lattice contract after one of its endpoints touches the floor, post
+//! or capsule rail. A stretched muscle contracts; a compressed muscle
+//! relaxes. Two independent runs are then compared
 //! bit-for-bit and the final state hash is printed.
 
 use izanagi_kit::fixed::Fixed;
 use izanagi_kit::neural::{Activation, Layer, Network};
-use izanagi_kit::softbody::{CollisionCircle, CollisionPlane, CollisionShape, SoftBody};
+use izanagi_kit::softbody::{
+    CollisionCapsule, CollisionCircle, CollisionPlane, CollisionShape, SoftBody,
+};
 use izanagi_kit::vec::Vec2;
 use izanagi_kit::world_hash::hash_state;
 
@@ -52,7 +55,18 @@ fn run() -> (u64, SoftBody) {
         Fixed::from_ratio(1, 2),
     )
     .expect("post circle is valid");
-    let shapes = [CollisionShape::from(floor), CollisionShape::from(post)];
+    let rail = CollisionCapsule::new(
+        Vec2::new(Fixed::ONE, Fixed::from_int(7)),
+        Vec2::new(Fixed::from_int(7), Fixed::from_int(7)),
+        Fixed::from_ratio(1, 2),
+        Fixed::from_ratio(1, 3),
+    )
+    .expect("capsule rail is valid");
+    let shapes = [
+        CollisionShape::from(floor),
+        CollisionShape::from(post),
+        CollisionShape::from(rail),
+    ];
     for _ in 0..120 {
         assert!(body.step_with_muscle_contact_policy_and_shapes(
             &policy,
@@ -86,6 +100,13 @@ fn main() {
         Fixed::from_ratio(1, 2),
     )
     .expect("post circle is valid");
+    let rail = CollisionCapsule::new(
+        Vec2::new(Fixed::ONE, Fixed::from_int(7)),
+        Vec2::new(Fixed::from_int(7), Fixed::from_int(7)),
+        Fixed::from_ratio(1, 2),
+        Fixed::from_ratio(1, 3),
+    )
+    .expect("capsule rail is valid");
     assert!(body_a
         .positions()
         .iter()
@@ -94,6 +115,11 @@ fn main() {
         .positions()
         .iter()
         .all(|&p| { (p - post.center()).len() >= post.radius() - Fixed::from_raw(4) }));
+    assert!(body_a.positions().iter().all(|&p| {
+        let clamped_x = p.x.clamp(rail.a().x, rail.b().x);
+        let closest = Vec2::new(clamped_x, rail.a().y);
+        (p - closest).len() >= rail.radius() - Fixed::from_raw(4)
+    }));
     let center = body_a.center();
     assert!(center.y > Fixed::ZERO, "gravity did not deform the lattice");
     assert!(
