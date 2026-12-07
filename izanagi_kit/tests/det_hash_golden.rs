@@ -584,6 +584,15 @@ fn cases() -> Vec<(&'static str, u64)> {
                 .expect("golden network shape is valid");
             hash_state(&network)
         }),
+        ("softbody::CollisionPlane(sample)", {
+            let plane = izanagi_kit::softbody::CollisionPlane::new(
+                Vec2::new(Fixed::ZERO, Fixed::from_int(4)),
+                Vec2::new(Fixed::ZERO, Fixed::from_int(-1)),
+                Fixed::from_ratio(1, 4),
+            )
+            .expect("golden collision plane is valid");
+            hash_state(&plane)
+        }),
         ("softbody::Muscle(actuated)", {
             let mut muscle = izanagi_kit::softbody::Muscle::new(0, 1, Fixed::from_int(4))
                 .with_response(Fixed::ONE, Fixed::from_ratio(1, 4));
@@ -713,6 +722,7 @@ const EXPECTED: &[(&str, u64)] = &[
     ("rigid::World(1body,1solid)", 0xde43911ce2d5a877),
     ("neural::Layer(sample)", 0xa9a896e0241d070c),
     ("neural::Network(sample)", 0x322dc22d008511b5),
+    ("softbody::CollisionPlane(sample)", 0xf139b0675d3be2e7),
     ("softbody::Muscle(actuated)", 0x77988a2860a2d2e9),
     (
         "softbody::SoftBody(grid,pinned,actuated)",

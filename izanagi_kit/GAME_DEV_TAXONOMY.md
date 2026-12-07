@@ -367,7 +367,7 @@
 - K4 線分述語（掃引衝突・壁判定・LOS 補助）✅ `segment`（`segments_intersect`/`point_on_segment`/`point_segment_dist2`/`segment_dist2` — i128 orientation 厳密判定。距離は `dist²` の ceiling 返却で `==0` ⟺ 幾何学的に接する、を整数のまま保証。端点-on-線分・collinear 退化を全分岐網羅 + 独立式オラクルと乱数検証）
 - K5 最近点対（密度検証・近接 hotspot 解析）✅ `closestpair::closest_pair`（分割統治 O(n log n) — strip scan は y マージ済み、i128 距離²。同距は `(dist²,p,q)` 辞書順最小を返すので集合のみの純関数。O(n²) ブルートフォース argmin と同一 tie-break で 400 乱数集合一致検証）
 - K6 静的点索引（spawn 点・POI の最近傍/範囲クエリ — 均一密度を仮定しない空間分割）✅ `kdtree`（median-split 2-D kd-tree — `nearest`/`within`/`in_rect` を期待 O(log n)、分割軸交互・全 tuple sort で tie-break まで決定的。入力順に依らず同一点集合 → 同一回答。i128 距離²・辞書順 tie-break をブルートフォース全走査と乱数一致検証）
-- K7 軟体物理 + 神経筋制御 ✅ `softbody` / `neural`（Q16.16 Verlet 粒子と actuated rest length を持つ muscle lattice。dense `Network` は inference-only で整数のみの exact accumulation、SafeTensors F32 checkpoint も integer-only round-to-nearest-even quantization で読込、sensor layout は centroid/velocity/各 muscle strain に固定 — closed-loop でも `DetHash` replay に載る。機械 oracle: free-fall 解析解・収束・形状不一致不変・独立2実行 bit 一致）
+- K7 軟体物理 + 神経筋制御 ✅ `softbody` / `neural`（Q16.16 Verlet 粒子と actuated rest length を持つ muscle lattice。dense `Network` は inference-only で整数のみの exact accumulation、SafeTensors F32 checkpoint も integer-only round-to-nearest-even quantization で読込、sensor layout は centroid/velocity/各 muscle strain に固定。`CollisionPlane` の静的 half-plane が床/壁/斜面への投影・侵入速度除去・摩擦を integer-only で行い、closed-loop でも `DetHash` replay に載る。機械 oracle: free-fall 解析解・収束・形状不一致不変・床静止・摩擦速度・pin 例外・独立2実行 bit 一致）
 
 ## L. ゲームプレイ系 (Gameplay systems)
 - L1 ターンスケジューラ（energy system）✅ `turn` / L2 ステータス/戦闘式 ✅ `combat` / L3 インベントリ/アイテム ✅ `inventory` / L4 状態異常（buff/debuff の期限管理）✅ `status`

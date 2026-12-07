@@ -1,5 +1,5 @@
 //! Neural soft-body demo: a closed-loop muscle lattice driven by fixed-point
-//! neural inference.
+//! neural inference, colliding deterministically with a static floor.
 //!
 //! The policy is deliberately tiny and inspectable rather than a black-box
 //! checkpoint: each muscle's strain sensor feeds its actuator through one
@@ -9,7 +9,7 @@
 
 use izanagi_kit::fixed::Fixed;
 use izanagi_kit::neural::{Activation, Layer, Network};
-use izanagi_kit::softbody::SoftBody;
+use izanagi_kit::softbody::{CollisionPlane, SoftBody};
 use izanagi_kit::vec::Vec2;
 use izanagi_kit::world_hash::hash_state;
 
@@ -32,12 +32,22 @@ fn strain_feedback_policy(muscles: usize) -> Network {
 
 fn run() -> (u64, SoftBody) {
     let mut body = SoftBody::grid(5, 4, Fixed::from_int(2));
-    body.pin(0);
-    body.pin(4);
     let policy = strain_feedback_policy(body.muscle_count());
     let gravity = Vec2::new(Fixed::ZERO, Fixed::from_ratio(1, 16));
+    let floor = CollisionPlane::new(
+        Vec2::new(Fixed::ZERO, Fixed::from_int(8)),
+        Vec2::new(Fixed::ZERO, Fixed::from_int(-1)),
+        Fixed::from_ratio(1, 5),
+    )
+    .expect("floor plane is valid");
     for _ in 0..120 {
-        assert!(body.step_with_policy(&policy, gravity, Fixed::from_ratio(9, 10), 4));
+        assert!(body.step_with_policy_and_colliders(
+            &policy,
+            gravity,
+            Fixed::from_ratio(9, 10),
+            4,
+            &[floor]
+        ));
     }
     (hash_state(&body), body)
 }
@@ -51,13 +61,22 @@ fn main() {
         body_a.positions(),
         SoftBody::grid(5, 4, Fixed::from_int(2)).positions()
     );
-    assert_eq!(body_a.positions()[0], Vec2::ZERO);
-    assert_eq!(
-        body_a.positions()[4],
-        Vec2::new(Fixed::from_int(8), Fixed::ZERO)
-    );
+    let floor = CollisionPlane::new(
+        Vec2::new(Fixed::ZERO, Fixed::from_int(8)),
+        Vec2::new(Fixed::ZERO, Fixed::from_int(-1)),
+        Fixed::from_ratio(1, 5),
+    )
+    .expect("floor plane is valid");
+    assert!(body_a
+        .positions()
+        .iter()
+        .all(|&p| { (p - floor.point()).dot(floor.normal()) >= Fixed::ZERO }));
     let center = body_a.center();
     assert!(center.y > Fixed::ZERO, "gravity did not deform the lattice");
+    assert!(
+        center.y <= Fixed::from_int(8),
+        "lattice fell through the floor"
+    );
     println!(
         "neural soft-body ok: particles={} muscles={} hash={hash_a:016x} center_raw=({}, {})",
         body_a.particle_count(),
