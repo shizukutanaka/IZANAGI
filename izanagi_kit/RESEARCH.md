@@ -7808,3 +7808,34 @@ sensor は centroid/velocity/strain だけで、接地したかどうかを区�
 **検証**: 接触割合 1/2・法線・1量子 tolerance・strain の offset、policy
 shape 拒否の非破壊性、接触割合からの actuation、contact-aware closed-loop
 独立2実行 bit一致、既存 `(4+m)` sensor width 不変、両 example の再現性。
+
+
+## 第431次：丸い障害物 — deterministic CollisionCircle / CollisionShape
+
+第430次の接触感覚は plane slice に限定され、床・壁・斜面だけの世界だった。
+ゲームの soft body が実際に必要とする次の最小形状は、柱・石・丸い障害物
+である。half-plane を円で置き換えるだけなら別 API を増やせるが、床と円柱
+を同じ環境で使えなければ実用にならないため、mixed `CollisionShape` を追加
+した。
+
+- `CollisionCircle` は center + positive radius + friction の solid disk。
+  外向き放射 normal で投影し、plane と同じく inward normal velocity を除
+  去して tangential velocity に摩擦を掛ける。中心一致では escape direction
+  が数学的に一意でないため、hidden state を作らず deterministic な `+x`
+  fallback に固定した。
+- `CollisionShape::Plane` / `CollisionShape::Circle` を input slice order
+  で解決する。既存の plane-only `step_with_colliders` /
+  `sense_with_contacts` は残し、`step_with_shapes` /
+  `sense_with_shapes` / contact-aware policy variant を additive にした。
+  plane を shape に包んだとき legacy plane step と bit-identical であること
+  を oracle にしたので、形状拡張は既存 replay を変えない。
+- contact sensor の layout は変えない。円への接触では particle position
+  での放射 normal を使い、床・壁・円が混ざった環境でも同じ
+  `(7+m) inputs → m outputs` contract で policy を学習・replay できる。
+  engine 側も同じ shape API を f32 で提供し、example は中央の丸い柱へ
+  落ちる lattice を描画する。
+
+**検証**: radius/friction validation、軸方向の放射投影、中心 `+x` fallback、
+tangential friction、radial contact normal、pinned 例外、plane-as-shape と
+legacy plane step の bit/ exact 一致、mixed shape closed-loop 独立2実行一致、
+shape policy shape 拒否の非破壊性、両 example の obstacle 非貫通と再現性。

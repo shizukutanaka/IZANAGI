@@ -21,7 +21,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `step_with_contact_policy_and_colliders`) adds contacting-particle fraction
   and mean contact normal as a `(7 + muscle_count)`-input controller contract
   without changing the original `(4 + muscle_count)` sensor layout or adding
-  hidden replay state. SafeTensors F32 checkpoints in
+  hidden replay state. `CollisionCircle` and mixed `CollisionShape` slices
+  extend the same positional response and contact sensing to solid rounded
+  obstacles while plane-only calls remain source- and bit-compatible. SafeTensors
+  F32 checkpoints in
   the PyTorch `Linear` `[outputs, inputs]` layout load through integer-only
   round-to-nearest-even Q16.16 quantization (`layer_from_safetensors`,
   `network_from_safetensors`, `fixed_from_f32_bits`), so trained policies

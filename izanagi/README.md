@@ -63,7 +63,7 @@ cargo run --example hello              # 3-line hello world
 cargo run --example pong               # complete Pong, ~100 lines
 cargo run --example pong -- --terminal # play it in your terminal
 cargo run --example particles          # 500 particles/sec, gravity, fade
-cargo run --example neural_softbody # contact-aware neural soft-body lattice on a floor
+cargo run --example neural_softbody # contact-aware neural soft-body lattice around a post
 cargo run --example platformer         # gravity + jumping + swept-AABB
 cargo run --example roguelike          # BSP map, combat, screen-shake
 cargo run --example world              # tilemap + camera + sprite-anim
@@ -94,7 +94,7 @@ sequences. No window system required.
 | `math` | `Vec2`, `Vec3`, `Mat3`, `Rect` with operator overloads |
 | `collide` | AABB, swept AABB, ray, circle |
 | `physics` | `Body`, `Physics` — gravity, rigid-body-lite AABB response |
-| `softbody` | `SoftBody`, `Muscle`, `CollisionPlane`, fixed-width contact-aware neural actuation for mass-spring bodies |
+| `softbody` | `SoftBody`, `Muscle`, `CollisionPlane`, `CollisionCircle`, `CollisionShape`, fixed-width contact-aware neural actuation for mass-spring bodies |
 | `ease` | linear, quad, cubic, back, elastic, bounce, smoothstep |
 | `rng` | xorshift64, deterministic |
 | `save` | versioned binary save format |

@@ -1,5 +1,6 @@
 //! Neural soft-body demo: a closed-loop muscle lattice driven by fixed-point
-//! neural inference, colliding deterministically with a static floor.
+//! neural inference, colliding deterministically with a static floor and a
+//! rounded obstacle.
 //!
 //! The policy is deliberately tiny and inspectable rather than a black-box
 //! checkpoint: each muscle's strain sensor feeds its actuator through one
@@ -10,7 +11,7 @@
 
 use izanagi_kit::fixed::Fixed;
 use izanagi_kit::neural::{Activation, Layer, Network};
-use izanagi_kit::softbody::{CollisionPlane, SoftBody};
+use izanagi_kit::softbody::{CollisionCircle, CollisionPlane, CollisionShape, SoftBody};
 use izanagi_kit::vec::Vec2;
 use izanagi_kit::world_hash::hash_state;
 
@@ -39,18 +40,25 @@ fn run() -> (u64, SoftBody) {
     let policy = strain_feedback_policy(body.muscle_count());
     let gravity = Vec2::new(Fixed::ZERO, Fixed::from_ratio(1, 16));
     let floor = CollisionPlane::new(
-        Vec2::new(Fixed::ZERO, Fixed::from_int(8)),
+        Vec2::new(Fixed::ZERO, Fixed::from_int(10)),
         Vec2::new(Fixed::ZERO, Fixed::from_int(-1)),
         Fixed::from_ratio(1, 5),
     )
     .expect("floor plane is valid");
+    let post = CollisionCircle::new(
+        Vec2::new(Fixed::from_int(4), Fixed::from_int(8)),
+        Fixed::ONE,
+        Fixed::from_ratio(1, 2),
+    )
+    .expect("post circle is valid");
+    let shapes = [CollisionShape::from(floor), CollisionShape::from(post)];
     for _ in 0..120 {
-        assert!(body.step_with_contact_policy_and_colliders(
+        assert!(body.step_with_contact_policy_and_shapes(
             &policy,
             gravity,
             Fixed::from_ratio(9, 10),
             4,
-            &[floor]
+            &shapes
         ));
     }
     (hash_state(&body), body)
@@ -66,19 +74,29 @@ fn main() {
         SoftBody::grid(5, 4, Fixed::from_int(2)).positions()
     );
     let floor = CollisionPlane::new(
-        Vec2::new(Fixed::ZERO, Fixed::from_int(8)),
+        Vec2::new(Fixed::ZERO, Fixed::from_int(10)),
         Vec2::new(Fixed::ZERO, Fixed::from_int(-1)),
         Fixed::from_ratio(1, 5),
     )
     .expect("floor plane is valid");
+    let post = CollisionCircle::new(
+        Vec2::new(Fixed::from_int(4), Fixed::from_int(8)),
+        Fixed::ONE,
+        Fixed::from_ratio(1, 2),
+    )
+    .expect("post circle is valid");
     assert!(body_a
         .positions()
         .iter()
         .all(|&p| { (p - floor.point()).dot(floor.normal()) >= Fixed::ZERO }));
+    assert!(body_a
+        .positions()
+        .iter()
+        .all(|&p| { (p - post.center()).len() >= post.radius() - Fixed::from_raw(4) }));
     let center = body_a.center();
     assert!(center.y > Fixed::ZERO, "gravity did not deform the lattice");
     assert!(
-        center.y <= Fixed::from_int(8),
+        center.y <= Fixed::from_int(10),
         "lattice fell through the floor"
     );
     println!(
