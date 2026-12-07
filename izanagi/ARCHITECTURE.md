@@ -129,7 +129,7 @@ src/
 ├── math.rs       # Vec2/Vec3/Mat3/Rect, ops
 ├── collide.rs    # aabb_vs_aabb, swept_aabb, ray
 ├── physics.rs    # Body, Physics, gravity + AABB response
-├── softbody.rs   # SoftBody, Muscle, CollisionPlane/Circle/Shape, neural-actuated mass-spring physics
+├── softbody.rs   # SoftBody, Muscle, CollisionPlane/Circle/Shape, tactile neural-actuated mass-spring physics
 ├── ease.rs       # linear/quad/cubic/back/elastic/bounce
 ├── tween.rs      # Tween, Timer
 ├── rng.rs        # Rng, xorshift64

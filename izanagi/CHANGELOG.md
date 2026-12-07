@@ -26,7 +26,12 @@ changed in this session.
   policy contract while preserving the original sensor layout.
   `CollisionCircle` and mixed `CollisionShape` slices extend collision response
   and contact sensing to solid rounded obstacles while plane-only calls remain
-  unchanged. Includes `examples/neural_softbody.rs`.
+  unchanged. Distributed tactile sensing (`sense_with_muscle_contacts`,
+  `actuate_with_muscle_contacts`, `step_with_muscle_contact_policy_and_shapes`)
+  adds an opt-in `(7 + 4 × muscle_count)`-input contract with per-muscle strain,
+  endpoint contact fraction, and endpoint mean contact normal, so controllers
+  can distinguish which part of the body is touching. Includes
+  `examples/neural_softbody.rs`.
 - **`physics` module** — gravity and rigid-body-lite AABB physics
   (`Body`, `Physics`): world and per-body gravity, semi-implicit Euler
   integration, minimum-translation resolution with restitution and

@@ -7839,3 +7839,30 @@ shape 拒否の非破壊性、接触割合からの actuation、contact-aware cl
 tangential friction、radial contact normal、pinned 例外、plane-as-shape と
 legacy plane step の bit/ exact 一致、mixed shape closed-loop 独立2実行一致、
 shape policy shape 拒否の非破壊性、両 example の obstacle 非貫通と再現性。
+
+
+
+## 第432次：分布触覚 — per-muscle endpoint contact sensing
+
+第431次までの contact-aware layout は body 全体の接触粒子割合と平均法線だけ
+を返した。これは「接地したか」は分かっても、どの筋・どの末端が床や障害物
+に触れているかは分からない。歩行・這行・つかみ動作では接触位置の区別が
+制御そのものなので、sensor contract をさらに additive に拡張した。
+
+- 既存 `(4+m)` / `(7+m)` layout は変更しない。新しい opt-in layout は先頭
+  7 値を `(7+m)` と共有し、その後に muscle insertion order ごと
+  `strain, endpoint contact fraction, endpoint mean contact normal x/y`
+  の 4 値を置く。幅は `(7+4m)`。
+- endpoint contact fraction は 2 endpoint 中の接触数なので `0, 1/2, 1`
+  のみを取る。法線は endpoint-shape touch ごとの平均で、円では放射法線。
+  hidden state は持たず、現在位置と入力 shape slice の純粋関数のまま。
+- 制御幅は筋数に対して線形に増えるが、これは冗長ではなく触覚の空間分解能
+  そのものである。body-wide contact summary は最初の 7 値に残し、 coarse
+  な接地状態と local な末端状態の両方を policy が使えるようにした。
+- engine 側も同じ layout を f32 で提供し、両 example は global normal では
+  なく各 muscle endpoint の contact normal を使う tactile feedback policy
+  に更新した。
+
+**検証**: endpoint fraction/normal layout、円の radial normal、接触筋だけを
+actuate する policy、shape 拒否の非破壊性、mixed shape closed-loop の独立
+2実行一致、両 example の obstacle 非貫通と再現性。
