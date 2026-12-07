@@ -13,6 +13,9 @@
 //! tanh-like outputs. Positive output contracts a muscle; negative output
 //! relaxes it. Static [`CollisionPlane`] half-spaces provide floors, walls
 //! and slopes with inelastic normal response and tangential friction.
+//! Contact-aware control is opt-in through [`SoftBody::sense_with_contacts`]
+//! and [`SoftBody::actuate_with_contacts`], leaving the original sensor width
+//! unchanged.
 //!
 //! ```rust
 //! use izanagi::softbody::{Activation, NeuralLayer, NeuralNetwork, SoftBody};
@@ -27,6 +30,11 @@
 //! ```
 
 use crate::math::Vec2;
+
+// Small fixed contact envelope for normalized-plane rounding. It is not a
+// gameplay tuning parameter; at one ten-thousandth of a world unit it only
+// covers projection precision and sub-pixel proximity.
+const CONTACT_TOLERANCE: f32 = 1e-4;
 
 /// Activation applied to each neuron output.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -513,6 +521,34 @@ impl SoftBody {
         out
     }
 
+    /// Contact-aware fixed-width sensor vector: centroid x/y, mean velocity
+    /// x/y, contacting-particle fraction, mean contact normal x/y, then one
+    /// strain per muscle in insertion order. The width is
+    /// `7 + muscle_count`.
+    ///
+    /// A particle counts as touching a plane when its signed distance is at
+    /// most `1e-4` above the plane; deeper penetration also counts. The normal
+    /// is the mean of plane normals over all particle-plane touches, or zero
+    /// when there is no contact.
+    pub fn sense_with_contacts(&self, planes: &[CollisionPlane]) -> Vec<f32> {
+        let center = self.center();
+        let velocity = self.mean_velocity();
+        let (contact_fraction, contact_normal) = self.contact_summary(planes);
+        let mut out = vec![
+            center.x,
+            center.y,
+            velocity.x,
+            velocity.y,
+            contact_fraction,
+            contact_normal.x,
+            contact_normal.y,
+        ];
+        for muscle in &self.muscles {
+            out.push(self.strain(muscle));
+        }
+        out
+    }
+
     /// Evaluate a policy and write its outputs into muscle actuation. Returns
     /// `false` and changes nothing unless the network has exactly
     /// `(4 + muscle_count) inputs → muscle_count outputs`.
@@ -522,16 +558,25 @@ impl SoftBody {
         {
             return false;
         }
-        let Some(outputs) = network.eval(&self.sense()) else {
-            return false;
-        };
-        if outputs.len() != self.muscles.len() {
+        let inputs = self.sense();
+        self.actuate_from_inputs(network, &inputs)
+    }
+
+    /// Evaluate a contact-aware policy and write its outputs into muscle
+    /// actuation. Returns `false` and changes nothing unless the network has
+    /// exactly `(7 + muscle_count) inputs → muscle_count outputs`.
+    pub fn actuate_with_contacts(
+        &mut self,
+        network: &NeuralNetwork,
+        planes: &[CollisionPlane],
+    ) -> bool {
+        if network.input_width() != 7 + self.muscles.len()
+            || network.output_width() != self.muscles.len()
+        {
             return false;
         }
-        for (muscle, &output) in self.muscles.iter_mut().zip(outputs.iter()) {
-            muscle.actuation = output.clamp(-1.0, 1.0);
-        }
-        true
+        let inputs = self.sense_with_contacts(planes);
+        self.actuate_from_inputs(network, &inputs)
     }
 
     /// Actuate and then advance one step. Integration always runs; the
@@ -551,6 +596,21 @@ impl SoftBody {
         planes: &[CollisionPlane],
     ) -> bool {
         let accepted = self.actuate(network);
+        self.step_with_colliders(dt, gravity, planes);
+        accepted
+    }
+
+    /// Actuate from a contact-aware policy and advance one step against the
+    /// same collision planes. Integration always runs; the boolean reports
+    /// whether the `(7 + muscle_count) → muscle_count` shape was accepted.
+    pub fn step_with_contact_policy_and_colliders(
+        &mut self,
+        network: &NeuralNetwork,
+        dt: f32,
+        gravity: Vec2,
+        planes: &[CollisionPlane],
+    ) -> bool {
+        let accepted = self.actuate_with_contacts(network, planes);
         self.step_with_colliders(dt, gravity, planes);
         accepted
     }
@@ -598,6 +658,49 @@ impl SoftBody {
             particle.pos += particle.vel * dt;
         }
         self.resolve_colliders(planes);
+    }
+
+    fn actuate_from_inputs(&mut self, network: &NeuralNetwork, inputs: &[f32]) -> bool {
+        let Some(outputs) = network.eval(inputs) else {
+            return false;
+        };
+        if outputs.len() != self.muscles.len() {
+            return false;
+        }
+        for (muscle, &output) in self.muscles.iter_mut().zip(outputs.iter()) {
+            muscle.actuation = output.clamp(-1.0, 1.0);
+        }
+        true
+    }
+
+    fn contact_summary(&self, planes: &[CollisionPlane]) -> (f32, Vec2) {
+        if self.particles.is_empty() {
+            return (0.0, Vec2::ZERO);
+        }
+        let mut contacting_particles = 0_usize;
+        let mut normal_sum = Vec2::ZERO;
+        let mut touches = 0_usize;
+        for particle in &self.particles {
+            let mut particle_touching = false;
+            for plane in planes {
+                let signed = (particle.pos - plane.point).dot(plane.normal);
+                if signed <= CONTACT_TOLERANCE {
+                    particle_touching = true;
+                    normal_sum += plane.normal;
+                    touches += 1;
+                }
+            }
+            if particle_touching {
+                contacting_particles += 1;
+            }
+        }
+        let fraction = contacting_particles as f32 / self.particles.len() as f32;
+        let normal = if touches == 0 {
+            Vec2::ZERO
+        } else {
+            normal_sum / touches as f32
+        };
+        (fraction, normal)
     }
 
     fn resolve_colliders(&mut self, planes: &[CollisionPlane]) {
@@ -837,6 +940,98 @@ mod tests {
         body.pin(0);
         body.step_with_colliders(1.0 / 60.0, Vec2::new(0.0, 120.0), &[floor]);
         assert_eq!(body.position(0), Some(Vec2::new(0.0, 8.0)));
+    }
+
+    #[test]
+    fn contact_sensing_reports_fraction_and_mean_normal() {
+        let floor =
+            CollisionPlane::new(Vec2::new(0.0, 4.0), Vec2::new(0.0, -1.0), 0.0).expect("floor");
+        let body = SoftBody::new(&[Vec2::new(0.0, 4.0), Vec2::new(2.0, 0.0)]);
+        let sense = body.sense_with_contacts(&[floor]);
+        assert_eq!(sense.len(), 7);
+        assert_eq!(sense[4], 0.5);
+        assert_eq!(sense[5], 0.0);
+        assert_eq!(sense[6], -1.0);
+
+        let clear = body.sense_with_contacts(&[]);
+        assert_eq!(clear[4], 0.0);
+        assert_eq!(clear[5], 0.0);
+        assert_eq!(clear[6], 0.0);
+    }
+
+    #[test]
+    fn contact_sensing_uses_fixed_tolerance() {
+        let floor =
+            CollisionPlane::new(Vec2::new(0.0, 4.0), Vec2::new(0.0, -1.0), 0.0).expect("floor");
+        let touching = SoftBody::new(&[Vec2::new(0.0, 4.0 - 1e-4)]);
+        assert_eq!(touching.sense_with_contacts(&[floor])[4], 1.0);
+        let separated = SoftBody::new(&[Vec2::new(0.0, 4.0 - 2e-4)]);
+        assert_eq!(separated.sense_with_contacts(&[floor])[4], 0.0);
+    }
+
+    #[test]
+    fn contact_sensing_inserts_three_values_before_strains() {
+        let mut body = SoftBody::new(&[Vec2::new(0.0, 4.0), Vec2::new(4.0, 4.0)]);
+        assert!(body.add_muscle(0, 1, 2.0));
+        let floor =
+            CollisionPlane::new(Vec2::new(0.0, 4.0), Vec2::new(0.0, -1.0), 0.0).expect("floor");
+        let sense = body.sense_with_contacts(&[floor]);
+        assert_eq!(sense.len(), 8);
+        assert_eq!(sense[4], 1.0);
+        assert!(sense[7] > 0.0, "stretched strain {}", sense[7]);
+        assert_eq!(body.sense().len(), 5);
+    }
+
+    #[test]
+    fn contact_policy_actuates_from_contact_fraction() {
+        let mut body = SoftBody::new(&[Vec2::new(0.0, 4.0), Vec2::new(4.0, 4.0)]);
+        assert!(body.add_muscle(0, 1, 4.0));
+        let floor =
+            CollisionPlane::new(Vec2::new(0.0, 4.0), Vec2::new(0.0, -1.0), 0.0).expect("floor");
+        let inputs = 7 + body.muscle_count();
+        let mut weights = vec![0.0; inputs];
+        weights[4] = 1.0;
+        let layer = NeuralLayer::new(inputs, 1, &weights, &[0.0], Activation::Identity)
+            .expect("shape is valid");
+        let policy = NeuralNetwork::new(inputs, vec![layer]).expect("chain is valid");
+        assert!(body.actuate_with_contacts(&policy, &[floor]));
+        assert_eq!(body.muscles()[0].actuation, 1.0);
+        assert!(!body.actuate(&policy));
+    }
+
+    #[test]
+    fn wrong_contact_policy_shape_is_rejected_without_mutation() {
+        let mut body = SoftBody::new(&[Vec2::new(0.0, 0.0), Vec2::new(4.0, 0.0)]);
+        assert!(body.add_muscle(0, 1, 4.0));
+        assert!(!body.actuate_with_contacts(&constant_network(7, 1, 1.0), &[]));
+        assert!(!body.actuate_with_contacts(&constant_network(8, 2, 1.0), &[]));
+        assert_eq!(body.muscles()[0].actuation, 0.0);
+    }
+
+    #[test]
+    fn contact_aware_policy_replay_is_same_machine_exact() {
+        let build = || SoftBody::grid(3, 3, 10.0);
+        let (mut a, mut b) = (build(), build());
+        let inputs = 7 + a.muscle_count();
+        let outputs = a.muscle_count();
+        let policy = constant_network(inputs, outputs, 0.5);
+        let floor =
+            CollisionPlane::new(Vec2::new(0.0, 28.0), Vec2::new(0.0, -1.0), 0.25).expect("floor");
+        for _ in 0..30 {
+            assert!(a.step_with_contact_policy_and_colliders(
+                &policy,
+                1.0 / 120.0,
+                Vec2::new(0.0, 100.0),
+                &[floor]
+            ));
+            assert!(b.step_with_contact_policy_and_colliders(
+                &policy,
+                1.0 / 120.0,
+                Vec2::new(0.0, 100.0),
+                &[floor]
+            ));
+        }
+        assert_eq!(a, b);
     }
 
     #[test]

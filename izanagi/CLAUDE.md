@@ -38,7 +38,7 @@ examples/
   hello.rs     — 3-line smoke test
   pong.rs      — full game, --terminal flag
   particles.rs — 500/s, HSV, fade, --terminal
-  neural_softbody.rs — neural-actuated muscle lattice landing on a floor, fixed-step headless demo
+  neural_softbody.rs — contact-aware neural muscle lattice landing on a floor, fixed-step headless demo
   platformer.rs — gravity + swept-AABB + state machine
   roguelike.rs — BSP dungeon, ECS, state machine, events, --terminal
   world.rs     — scrolling tilemap + camera + sprite animation, --terminal

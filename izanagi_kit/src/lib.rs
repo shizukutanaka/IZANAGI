@@ -136,7 +136,8 @@
 //!   integer accumulation and saturating activations.
 //! - [`softbody`] — Verlet muscle lattice whose neural controller maps a
 //!   fixed centroid/velocity/strain sensor layout to actuated rest lengths,
-//!   with deterministic static collision planes for floors, walls and slopes.
+//!   with deterministic static collision planes and optional contact sensing
+//!   for floors, walls and slopes.
 //! - [`world_hash`] — FNV-1a per-frame state checksum for bit-exact replay, `hash_unordered` for permutation-invariant multiset hashing, and `LabeledDigest` for per-subsystem hash breakdowns that localize desyncs.
 //! - [`camera`] — integer camera / viewport (world↔screen coordinate mapping).
 //! - [`change`] — dirty-flag change detection (`Changed<T>`, `ChangeTracker`).

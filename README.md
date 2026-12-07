@@ -85,7 +85,7 @@ cargo run -p izanagi --example hello       # 3-line hello world
 cargo run -p izanagi --example pong        # complete Pong, ~100 lines
 cargo run -p izanagi --example pong -- --terminal   # play it in your terminal
 cargo run -p izanagi --example particles   # 500 particles/sec, gravity, fade
-cargo run -p izanagi --example neural_softbody # neural-actuated soft-body lattice on a floor
+cargo run -p izanagi --example neural_softbody # contact-aware neural soft-body lattice on a floor
 cargo run -p izanagi --example platformer  # gravity + jumping + swept-AABB
 cargo run -p izanagi --example roguelike   # BSP map, combat, screen-shake
 cargo run -p izanagi --example world       # tilemap + camera + sprite-anim
@@ -117,7 +117,7 @@ sequences. No window system required.
 | `math` | `Vec2`, `Vec3`, `Mat3`, `Rect` with operator overloads |
 | `collide` | AABB, swept AABB, ray, circle |
 | `physics` | `Body`, `Physics` — gravity, rigid-body-lite AABB response |
-| `softbody` | `SoftBody`, `Muscle`, `CollisionPlane`, fixed-width neural actuation for mass-spring bodies |
+| `softbody` | `SoftBody`, `Muscle`, `CollisionPlane`, fixed-width contact-aware neural actuation for mass-spring bodies |
 | `ease` | linear, quad, cubic, back, elastic, bounce, smoothstep |
 | `rng` | xorshift64, deterministic |
 | `save` | versioned binary save format |

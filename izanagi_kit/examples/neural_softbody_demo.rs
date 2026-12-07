@@ -3,9 +3,10 @@
 //!
 //! The policy is deliberately tiny and inspectable rather than a black-box
 //! checkpoint: each muscle's strain sensor feeds its actuator through one
-//! tanh neuron. A stretched muscle contracts; a compressed muscle relaxes.
-//! Two independent runs are then compared bit-for-bit and the final state hash
-//! is printed.
+//! tanh neuron, with an additional contact-normal input that makes the lattice
+//! contract after touching the floor. A stretched muscle contracts; a
+//! compressed muscle relaxes. Two independent runs are then compared
+//! bit-for-bit and the final state hash is printed.
 
 use izanagi_kit::fixed::Fixed;
 use izanagi_kit::neural::{Activation, Layer, Network};
@@ -14,10 +15,13 @@ use izanagi_kit::vec::Vec2;
 use izanagi_kit::world_hash::hash_state;
 
 fn strain_feedback_policy(muscles: usize) -> Network {
-    let inputs = 4 + muscles;
+    let inputs = 7 + muscles;
     let mut weights = vec![Fixed::ZERO; inputs * muscles];
     for muscle in 0..muscles {
-        weights[muscle * inputs + 4 + muscle] = Fixed::ONE;
+        // Contact normal y is sensor 6; floor contact (normal y = -1) adds a
+        // positive contraction bias through this negative weight.
+        weights[muscle * inputs + 6] = Fixed::from_ratio(-1, 2);
+        weights[muscle * inputs + 7 + muscle] = Fixed::ONE;
     }
     let layer = Layer::new(
         inputs,
@@ -41,7 +45,7 @@ fn run() -> (u64, SoftBody) {
     )
     .expect("floor plane is valid");
     for _ in 0..120 {
-        assert!(body.step_with_policy_and_colliders(
+        assert!(body.step_with_contact_policy_and_colliders(
             &policy,
             gravity,
             Fixed::from_ratio(9, 10),
