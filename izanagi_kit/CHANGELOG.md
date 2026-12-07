@@ -23,8 +23,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   without changing the original `(4 + muscle_count)` sensor layout or adding
   hidden replay state. `CollisionCircle` and mixed `CollisionShape` slices
   extend the same positional response and contact sensing to solid rounded
-  obstacles while plane-only calls remain source- and bit-compatible. SafeTensors
-  F32 checkpoints in
+  obstacles while plane-only calls remain source- and bit-compatible.
+  Distributed tactile sensing (`sense_with_muscle_contacts`,
+  `actuate_with_muscle_contacts`, `step_with_muscle_contact_policy_and_shapes`)
+  is a further opt-in `(7 + 4 × muscle_count)`-input contract: after the same
+  seven global values, every muscle reports strain, endpoint contact fraction,
+  and endpoint mean contact normal x/y, letting controllers distinguish which
+  part of the body is touching. SafeTensors F32 checkpoints in
   the PyTorch `Linear` `[outputs, inputs]` layout load through integer-only
   round-to-nearest-even Q16.16 quantization (`layer_from_safetensors`,
   `network_from_safetensors`, `fixed_from_f32_bits`), so trained policies

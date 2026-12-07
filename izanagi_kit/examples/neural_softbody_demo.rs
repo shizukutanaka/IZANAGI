@@ -4,8 +4,8 @@
 //!
 //! The policy is deliberately tiny and inspectable rather than a black-box
 //! checkpoint: each muscle's strain sensor feeds its actuator through one
-//! tanh neuron, with an additional contact-normal input that makes the lattice
-//! contract after touching the floor. A stretched muscle contracts; a
+//! tanh neuron, with an additional endpoint contact-normal input that makes the lattice
+//! contract after one of its endpoints touches the floor or post. A stretched muscle contracts; a
 //! compressed muscle relaxes. Two independent runs are then compared
 //! bit-for-bit and the final state hash is printed.
 
@@ -16,13 +16,14 @@ use izanagi_kit::vec::Vec2;
 use izanagi_kit::world_hash::hash_state;
 
 fn strain_feedback_policy(muscles: usize) -> Network {
-    let inputs = 7 + muscles;
+    let inputs = 7 + 4 * muscles;
     let mut weights = vec![Fixed::ZERO; inputs * muscles];
     for muscle in 0..muscles {
-        // Contact normal y is sensor 6; floor contact (normal y = -1) adds a
+        let base = 7 + 4 * muscle;
+        // Endpoint contact normal y is base + 3; upward contact normals add a
         // positive contraction bias through this negative weight.
-        weights[muscle * inputs + 6] = Fixed::from_ratio(-1, 2);
-        weights[muscle * inputs + 7 + muscle] = Fixed::ONE;
+        weights[muscle * inputs + base + 3] = Fixed::from_ratio(-1, 2);
+        weights[muscle * inputs + base] = Fixed::ONE;
     }
     let layer = Layer::new(
         inputs,
@@ -53,7 +54,7 @@ fn run() -> (u64, SoftBody) {
     .expect("post circle is valid");
     let shapes = [CollisionShape::from(floor), CollisionShape::from(post)];
     for _ in 0..120 {
-        assert!(body.step_with_contact_policy_and_shapes(
+        assert!(body.step_with_muscle_contact_policy_and_shapes(
             &policy,
             gravity,
             Fixed::from_ratio(9, 10),

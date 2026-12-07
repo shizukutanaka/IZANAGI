@@ -17,6 +17,11 @@
 //! [`SoftBody::sense_with_contacts`] inserts contact fraction and mean contact
 //! normal before the strains, so [`SoftBody::actuate_with_contacts`] expects
 //! `7 + muscle_count` inputs while the original contract remains unchanged.
+//! Distributed tactile control is a further opt-in:
+//! [`SoftBody::sense_with_muscle_contacts`] keeps those first seven global
+//! values and then stores four values per muscle in insertion order — passive
+//! strain, endpoint contact fraction, and endpoint mean contact normal x/y —
+//! for a `(7 + 4 × muscle_count)`-input controller.
 //! Each output is clamped to
 //! `[-1, 1]`; positive values contract the muscle and negative values relax
 //! it. Actuation itself changes no positions — it only changes the target rest
@@ -488,6 +493,38 @@ impl SoftBody {
         self.contact_sensor_vec(contact_fraction, contact_normal)
     }
 
+    /// Distributed tactile sensor vector for mixed collision shapes. The first
+    /// seven values match [`SoftBody::sense_with_shapes`]; then each muscle in
+    /// insertion order contributes four values: passive strain, endpoint
+    /// contact fraction (`0`, `1/2`, or `1`), and mean endpoint contact normal
+    /// x/y. The width is `7 + 4 × muscle_count`.
+    ///
+    /// This local layout lets one policy output distinguish which part of the
+    /// body is touching instead of receiving only a body-wide contact summary.
+    /// It remains a pure function of current positions and supplied shapes.
+    pub fn sense_with_muscle_contacts(&self, shapes: &[CollisionShape]) -> Vec<Fixed> {
+        let (contact_fraction, contact_normal) = self.contact_summary_shapes(shapes);
+        let center = self.center();
+        let velocity = self.mean_velocity();
+        let mut out = vec![
+            center.x,
+            center.y,
+            velocity.x,
+            velocity.y,
+            contact_fraction,
+            contact_normal.x,
+            contact_normal.y,
+        ];
+        for muscle in &self.muscles {
+            let (local_fraction, local_normal) = self.muscle_contact_summary_shapes(shapes, muscle);
+            out.push(self.strain(muscle));
+            out.push(local_fraction);
+            out.push(local_normal.x);
+            out.push(local_normal.y);
+        }
+        out
+    }
+
     /// Evaluate a neural controller and write its outputs into muscle
     /// actuation. Returns `false` and changes nothing when the network shape
     /// is not `(4 + muscle_count) inputs → muscle_count outputs`.
@@ -524,6 +561,24 @@ impl SoftBody {
             return false;
         }
         let inputs = self.sense_with_shapes(shapes);
+        self.actuate_from_inputs(network, &inputs)
+    }
+
+    /// Evaluate a distributed-tactile neural controller and write its outputs
+    /// into muscle actuation. Returns `false` and changes nothing when the
+    /// network shape is not `(7 + 4 × muscle_count) inputs → muscle_count
+    /// outputs`.
+    pub fn actuate_with_muscle_contacts(
+        &mut self,
+        network: &Network,
+        shapes: &[CollisionShape],
+    ) -> bool {
+        if network.input_width() != 7 + 4 * self.muscles.len()
+            || network.output_width() != self.muscles.len()
+        {
+            return false;
+        }
+        let inputs = self.sense_with_muscle_contacts(shapes);
         self.actuate_from_inputs(network, &inputs)
     }
 
@@ -584,6 +639,22 @@ impl SoftBody {
         shapes: &[CollisionShape],
     ) -> bool {
         let accepted = self.actuate_with_shapes(network, shapes);
+        self.step_with_shapes(accel, damping, iterations, shapes);
+        accepted
+    }
+
+    /// Actuate from a distributed-tactile network and advance one tick against
+    /// mixed collision shapes. Integration always runs; the boolean reports
+    /// whether the `(7 + 4 × muscle_count) → muscle_count` shape was accepted.
+    pub fn step_with_muscle_contact_policy_and_shapes(
+        &mut self,
+        network: &Network,
+        accel: Vec2,
+        damping: Fixed,
+        iterations: usize,
+        shapes: &[CollisionShape],
+    ) -> bool {
+        let accepted = self.actuate_with_muscle_contacts(network, shapes);
         self.step_with_shapes(accel, damping, iterations, shapes);
         accepted
     }
@@ -689,6 +760,46 @@ impl SoftBody {
             out.push(self.strain(muscle));
         }
         out
+    }
+
+    fn muscle_contact_summary_shapes(
+        &self,
+        shapes: &[CollisionShape],
+        muscle: &Muscle,
+    ) -> (Fixed, Vec2) {
+        let mut touching_endpoints = 0_i128;
+        let mut normal_x = 0_i128;
+        let mut normal_y = 0_i128;
+        let mut touches = 0_i128;
+        for index in [muscle.a, muscle.b] {
+            if index >= self.pos.len() {
+                continue;
+            }
+            let pos = self.pos[index];
+            let mut endpoint_touching = false;
+            for shape in shapes {
+                let (signed, normal) = shape_contact(*shape, pos);
+                if signed <= CONTACT_TOLERANCE {
+                    endpoint_touching = true;
+                    normal_x += normal.x.raw() as i128;
+                    normal_y += normal.y.raw() as i128;
+                    touches += 1;
+                }
+            }
+            if endpoint_touching {
+                touching_endpoints += 1;
+            }
+        }
+        let fraction = Fixed::from_raw((touching_endpoints * Fixed::ONE.raw() as i128 / 2) as i32);
+        let normal = if touches == 0 {
+            Vec2::ZERO
+        } else {
+            Vec2::new(
+                Fixed::from_raw((normal_x / touches) as i32),
+                Fixed::from_raw((normal_y / touches) as i32),
+            )
+        };
+        (fraction, normal)
     }
 
     fn actuate_from_inputs(&mut self, network: &Network, inputs: &[Fixed]) -> bool {
@@ -1337,6 +1448,98 @@ mod tests {
         let shapes = [CollisionShape::from(floor), CollisionShape::from(post)];
         assert!(body.step_with_policy_and_shapes(&policy, v(0, 1), Fixed::ONE, 1, &shapes));
         assert!(body.muscles()[0].actuation > Fixed::ZERO);
+    }
+
+    #[test]
+    fn muscle_contact_sensing_reports_endpoint_fraction_and_normal() {
+        let floor = CollisionPlane::new(v(0, 4), v(0, -1), Fixed::ZERO).expect("floor");
+        let mut body = SoftBody::new(&[v(0, 4), v(4, 0)]);
+        assert!(body.add_muscle(0, 1, Fixed::from_int(4)));
+        let shapes = [CollisionShape::from(floor)];
+        let sense = body.sense_with_muscle_contacts(&shapes);
+        assert_eq!(sense.len(), 11);
+        assert_eq!(sense[4], f(1, 2));
+        assert_eq!(sense[8], f(1, 2));
+        assert_eq!(sense[9], Fixed::ZERO);
+        assert_eq!(sense[10], Fixed::from_int(-1));
+    }
+
+    #[test]
+    fn muscle_contact_sensing_uses_shape_radial_normal() {
+        let circle =
+            CollisionCircle::new(v(5, 5), Fixed::from_int(2), Fixed::ZERO).expect("circle");
+        let mut body = SoftBody::new(&[v(7, 5), v(20, 20)]);
+        assert!(body.add_muscle(0, 1, Fixed::from_int(13)));
+        let shapes = [CollisionShape::from(circle)];
+        let sense = body.sense_with_muscle_contacts(&shapes);
+        assert_eq!(sense[8], f(1, 2));
+        assert_eq!(sense[9], Fixed::ONE);
+        assert_eq!(sense[10], Fixed::ZERO);
+    }
+
+    #[test]
+    fn muscle_contact_policy_actuates_from_the_touching_muscle() {
+        let floor = CollisionPlane::new(v(0, 4), v(0, -1), Fixed::ZERO).expect("floor");
+        let mut body = SoftBody::new(&[v(0, 4), v(4, 4), v(8, 0), v(12, 0)]);
+        assert!(body.add_muscle(0, 1, Fixed::from_int(4)));
+        assert!(body.add_muscle(2, 3, Fixed::from_int(4)));
+        let inputs = 7 + 4 * body.muscle_count();
+        let outputs = body.muscle_count();
+        let mut weights = vec![Fixed::ZERO; inputs * outputs];
+        weights[8] = Fixed::ONE;
+        weights[inputs + 12] = Fixed::ONE;
+        let layer = Layer::new(
+            inputs,
+            outputs,
+            &weights,
+            &vec![Fixed::ZERO; outputs],
+            Activation::Identity,
+        )
+        .expect("shape is valid");
+        let policy = Network::new(inputs, vec![layer]).expect("chain is valid");
+        let shapes = [CollisionShape::from(floor)];
+        assert!(body.actuate_with_muscle_contacts(&policy, &shapes));
+        assert_eq!(body.muscles()[0].actuation, Fixed::ONE);
+        assert_eq!(body.muscles()[1].actuation, Fixed::ZERO);
+    }
+
+    #[test]
+    fn wrong_muscle_contact_policy_shape_is_rejected_without_mutation() {
+        let mut body = SoftBody::new(&[Vec2::ZERO, v(4, 0)]);
+        assert!(body.add_muscle(0, 1, Fixed::from_int(4)));
+        assert!(!body.actuate_with_muscle_contacts(&constant_network(10, 1, Fixed::ONE), &[]));
+        assert!(!body.actuate_with_muscle_contacts(&constant_network(11, 2, Fixed::ONE), &[]));
+        assert_eq!(body.muscles()[0].actuation, Fixed::ZERO);
+    }
+
+    #[test]
+    fn muscle_contact_closed_loop_replay_is_bit_equal() {
+        let build = || SoftBody::grid(3, 3, Fixed::from_int(2));
+        let (mut a, mut b) = (build(), build());
+        let inputs = 7 + 4 * a.muscle_count();
+        let outputs = a.muscle_count();
+        let policy = constant_network(inputs, outputs, f(1, 2));
+        let floor = CollisionPlane::new(v(0, 8), v(0, -1), f(1, 4)).expect("floor");
+        let post = CollisionCircle::new(v(3, 5), Fixed::ONE, f(1, 2)).expect("circle");
+        let shapes = [CollisionShape::from(floor), CollisionShape::from(post)];
+        for _ in 0..32 {
+            assert!(a.step_with_muscle_contact_policy_and_shapes(
+                &policy,
+                v(0, 1),
+                f(9, 10),
+                4,
+                &shapes
+            ));
+            assert!(b.step_with_muscle_contact_policy_and_shapes(
+                &policy,
+                v(0, 1),
+                f(9, 10),
+                4,
+                &shapes
+            ));
+        }
+        assert_eq!(a, b);
+        assert_eq!(hash_state(&a), hash_state(&b));
     }
 
     #[test]

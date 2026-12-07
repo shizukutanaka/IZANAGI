@@ -2,8 +2,8 @@
 //! strain-feedback controller.
 //!
 //! Each muscle strain is one network input and that muscle's actuator is the
-//! corresponding output, with contact-normal input adding contraction after
-//! floor contact. A stretched muscle contracts; a compressed muscle relaxes
+//! corresponding output, with endpoint contact-normal input adding contraction after
+//! local floor or post contact. A stretched muscle contracts; a compressed muscle relaxes
 //! while the lattice lands on a frictioned static floor. The example
 //! is deterministic per machine because integration uses a scripted fixed
 //! timestep, and it exits headlessly after 180 frames.
@@ -15,13 +15,14 @@ use izanagi::softbody::{
 use izanagi::{Color, Engine, Vec2};
 
 fn strain_feedback_policy(muscles: usize) -> NeuralNetwork {
-    let inputs = 7 + muscles;
+    let inputs = 7 + 4 * muscles;
     let mut weights = vec![0.0; inputs * muscles];
     for muscle in 0..muscles {
-        // Contact normal y is sensor 6; floor contact (normal y = -1) adds a
+        let base = 7 + 4 * muscle;
+        // Endpoint contact normal y is base + 3; upward contact normals add a
         // positive contraction bias through this negative weight.
-        weights[muscle * inputs + 6] = -0.5;
-        weights[muscle * inputs + 7 + muscle] = 1.0;
+        weights[muscle * inputs + base + 3] = -0.5;
+        weights[muscle * inputs + base] = 1.0;
     }
     let layer = NeuralLayer::new(inputs, muscles, &weights, &vec![0.0; muscles], Activation::Tanh)
         .expect("demo policy shape is valid");
@@ -50,8 +51,12 @@ fn main() {
                 e.render.resize(640, 480);
                 e.render.set_clear(Color::rgb8(7, 8, 18));
             }
-            let accepted =
-                body.step_with_contact_policy_and_shapes(&policy, 1.0 / 120.0, gravity, &shapes);
+            let accepted = body.step_with_muscle_contact_policy_and_shapes(
+                &policy,
+                1.0 / 120.0,
+                gravity,
+                &shapes,
+            );
             assert!(accepted);
 
             e.render.line(
