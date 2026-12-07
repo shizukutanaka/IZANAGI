@@ -16,7 +16,11 @@ changed in this session.
   `SoftBody` combines semi-implicit particles with `Muscle` springs whose
   rest lengths are driven by dense `NeuralNetwork` inference. The controller
   layout is fixed (centroid, mean velocity, per-muscle strain) and matches the
-  deterministic kit implementation. Includes `examples/neural_softbody.rs`.
+  deterministic kit implementation. Static `CollisionPlane` half-spaces add
+  floors, walls and slopes with inelastic normal response and tangential
+  friction through `step_with_colliders` and
+  `step_with_policy_and_colliders`; the legacy methods remain unchanged for
+  empty collision lists. Includes `examples/neural_softbody.rs`.
 - **`physics` module** — gravity and rigid-body-lite AABB physics
   (`Body`, `Physics`): world and per-body gravity, semi-implicit Euler
   integration, minimum-translation resolution with restitution and

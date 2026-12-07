@@ -11,7 +11,8 @@
 //! centroid x/y, mean velocity x/y, then one strain per muscle in insertion
 //! order. A valid policy has `4 + muscle_count` inputs and `muscle_count`
 //! tanh-like outputs. Positive output contracts a muscle; negative output
-//! relaxes it.
+//! relaxes it. Static [`CollisionPlane`] half-spaces provide floors, walls
+//! and slopes with inelastic normal response and tangential friction.
 //!
 //! ```rust
 //! use izanagi::softbody::{Activation, NeuralLayer, NeuralNetwork, SoftBody};
@@ -187,6 +188,50 @@ impl NeuralNetwork {
             values = layer.eval(&values)?;
         }
         Some(values)
+    }
+}
+
+/// A static half-plane collider for soft-body particles.
+///
+/// `normal` points into the free (non-solid) side and is normalized at
+/// construction. Penetrating particles are projected onto the plane, inward
+/// normal velocity is removed, and tangential velocity is scaled by
+/// `1 − friction`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CollisionPlane {
+    point: Vec2,
+    normal: Vec2,
+    friction: f32,
+}
+
+impl CollisionPlane {
+    /// Construct a plane, or return `None` for a zero/non-finite normal or
+    /// non-finite friction. `friction` is clamped to `[0, 1]`.
+    pub fn new(point: Vec2, normal: Vec2, friction: f32) -> Option<CollisionPlane> {
+        let len = normal.len();
+        if len <= 1e-6 || !len.is_finite() || !friction.is_finite() {
+            return None;
+        }
+        Some(CollisionPlane {
+            point,
+            normal: normal / len,
+            friction: friction.clamp(0.0, 1.0),
+        })
+    }
+
+    /// One point on the plane.
+    pub fn point(&self) -> Vec2 {
+        self.point
+    }
+
+    /// Unit normal pointing into free space.
+    pub fn normal(&self) -> Vec2 {
+        self.normal
+    }
+
+    /// Tangential velocity fraction removed on contact, in `[0, 1]`.
+    pub fn friction(&self) -> f32 {
+        self.friction
     }
 }
 
@@ -492,14 +537,34 @@ impl SoftBody {
     /// Actuate and then advance one step. Integration always runs; the
     /// boolean reports whether the policy shape was accepted.
     pub fn step_with_policy(&mut self, network: &NeuralNetwork, dt: f32, gravity: Vec2) -> bool {
+        self.step_with_policy_and_colliders(network, dt, gravity, &[])
+    }
+
+    /// Actuate and then advance one step against static collision planes.
+    /// Integration always runs; the boolean reports whether the policy shape
+    /// was accepted.
+    pub fn step_with_policy_and_colliders(
+        &mut self,
+        network: &NeuralNetwork,
+        dt: f32,
+        gravity: Vec2,
+        planes: &[CollisionPlane],
+    ) -> bool {
         let accepted = self.actuate(network);
-        self.step(dt, gravity);
+        self.step_with_colliders(dt, gravity, planes);
         accepted
     }
 
     /// Advance by `dt` seconds under `gravity`. Non-positive or non-finite
     /// `dt` is a no-op so paused games can call this unconditionally.
     pub fn step(&mut self, dt: f32, gravity: Vec2) {
+        self.step_with_colliders(dt, gravity, &[]);
+    }
+
+    /// Advance by `dt` seconds under `gravity`, then project particles out of
+    /// every collision plane in slice order. Non-positive or non-finite `dt`
+    /// remains a no-op.
+    pub fn step_with_colliders(&mut self, dt: f32, gravity: Vec2, planes: &[CollisionPlane]) {
         if dt <= 0.0 || !dt.is_finite() {
             return;
         }
@@ -531,6 +596,29 @@ impl SoftBody {
             let acceleration = gravity + forces[i] * particle.inv_mass;
             particle.vel += acceleration * dt;
             particle.pos += particle.vel * dt;
+        }
+        self.resolve_colliders(planes);
+    }
+
+    fn resolve_colliders(&mut self, planes: &[CollisionPlane]) {
+        for plane in planes {
+            for particle in &mut self.particles {
+                if particle.pinned || particle.inv_mass <= 0.0 {
+                    continue;
+                }
+                let signed = (particle.pos - plane.point).dot(plane.normal);
+                if signed >= 0.0 {
+                    continue;
+                }
+                particle.pos -= plane.normal * signed;
+                let inward_speed = particle.vel.dot(plane.normal);
+                if inward_speed < 0.0 {
+                    particle.vel -= plane.normal * inward_speed;
+                }
+                let normal_velocity = plane.normal * particle.vel.dot(plane.normal);
+                let tangential_velocity = particle.vel - normal_velocity;
+                particle.vel = normal_velocity + tangential_velocity * (1.0 - plane.friction);
+            }
         }
     }
 }
@@ -699,6 +787,97 @@ mod tests {
         body.set_velocity(1, Vec2::new(1.0, 0.0));
         let sense = body.sense();
         assert_eq!(sense, vec![3.0, 0.0, 1.0, 0.0, 2.0]);
+    }
+
+    #[test]
+    fn collision_plane_normalizes_and_clamps_friction() {
+        let plane = CollisionPlane::new(Vec2::new(0.0, 4.0), Vec2::new(0.0, -2.0), 7.0)
+            .expect("valid plane");
+        assert_eq!(plane.point(), Vec2::new(0.0, 4.0));
+        assert_eq!(plane.normal(), Vec2::new(0.0, -1.0));
+        assert_eq!(plane.friction(), 1.0);
+        assert!(CollisionPlane::new(Vec2::ZERO, Vec2::ZERO, 0.0).is_none());
+        assert!(CollisionPlane::new(Vec2::ZERO, Vec2::new(0.0, -1.0), f32::NAN).is_none());
+        let frictionless = CollisionPlane::new(Vec2::ZERO, Vec2::new(0.0, -1.0), -2.0)
+            .expect("negative friction clamps");
+        assert_eq!(frictionless.friction(), 0.0);
+    }
+
+    #[test]
+    fn floor_collision_catches_falling_particle() {
+        let floor =
+            CollisionPlane::new(Vec2::new(0.0, 4.0), Vec2::new(0.0, -1.0), 0.0).expect("floor");
+        let mut body = SoftBody::new(&[Vec2::ZERO]);
+        for _ in 0..180 {
+            body.step_with_colliders(1.0 / 60.0, Vec2::new(0.0, 120.0), &[floor]);
+        }
+        let position = body.position(0).expect("particle exists");
+        assert!(position.y <= 4.0001, "position {position:?}");
+        assert!(position.y > 3.9, "position {position:?}");
+    }
+
+    #[test]
+    fn contact_removes_inward_velocity_and_applies_friction() {
+        let floor =
+            CollisionPlane::new(Vec2::new(0.0, 4.0), Vec2::new(0.0, -1.0), 0.5).expect("floor");
+        let mut body = SoftBody::new(&[Vec2::new(0.0, 5.0)]);
+        body.set_velocity(0, Vec2::new(4.0, 2.0));
+        body.step_with_colliders(1e-6, Vec2::ZERO, &[floor]);
+        assert_eq!(body.position(0).expect("particle exists").y, 4.0);
+        let velocity = body.velocity(0).expect("particle exists");
+        assert!(velocity.x < 2.1 && velocity.x > 1.9, "velocity {velocity:?}");
+        assert!(velocity.y.abs() < 1e-4, "velocity {velocity:?}");
+    }
+
+    #[test]
+    fn pinned_particles_ignore_collision_planes() {
+        let floor =
+            CollisionPlane::new(Vec2::new(0.0, 4.0), Vec2::new(0.0, -1.0), 0.0).expect("floor");
+        let mut body = SoftBody::new(&[Vec2::new(0.0, 8.0)]);
+        body.pin(0);
+        body.step_with_colliders(1.0 / 60.0, Vec2::new(0.0, 120.0), &[floor]);
+        assert_eq!(body.position(0), Some(Vec2::new(0.0, 8.0)));
+    }
+
+    #[test]
+    fn empty_collision_list_matches_legacy_step_exactly() {
+        let build = || SoftBody::grid(3, 2, 10.0);
+        let (mut legacy, mut explicit) = (build(), build());
+        for _ in 0..30 {
+            legacy.step(1.0 / 120.0, Vec2::new(0.0, 100.0));
+            explicit.step_with_colliders(1.0 / 120.0, Vec2::new(0.0, 100.0), &[]);
+        }
+        assert_eq!(legacy, explicit);
+    }
+
+    #[test]
+    fn colliding_policy_replay_is_same_machine_exact() {
+        let build = || {
+            let mut body = SoftBody::grid(3, 3, 10.0);
+            body.pin(0);
+            body
+        };
+        let (mut a, mut b) = (build(), build());
+        let inputs = 4 + a.muscle_count();
+        let outputs = a.muscle_count();
+        let policy = constant_network(inputs, outputs, 0.5);
+        let floor =
+            CollisionPlane::new(Vec2::new(0.0, 28.0), Vec2::new(0.0, -1.0), 0.25).expect("floor");
+        for _ in 0..30 {
+            assert!(a.step_with_policy_and_colliders(
+                &policy,
+                1.0 / 120.0,
+                Vec2::new(0.0, 100.0),
+                &[floor]
+            ));
+            assert!(b.step_with_policy_and_colliders(
+                &policy,
+                1.0 / 120.0,
+                Vec2::new(0.0, 100.0),
+                &[floor]
+            ));
+        }
+        assert_eq!(a, b);
     }
 
     #[test]

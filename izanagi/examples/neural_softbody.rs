@@ -3,10 +3,11 @@
 //!
 //! Each muscle strain is one network input and that muscle's actuator is the
 //! corresponding output. A stretched muscle contracts; a compressed muscle
-//! relaxes. The example is deterministic per machine because integration uses
-//! a scripted fixed timestep, and it exits headlessly after 180 frames.
+//! relaxes while the lattice lands on a frictioned static floor. The example
+//! is deterministic per machine because integration uses a scripted fixed
+//! timestep, and it exits headlessly after 180 frames.
 
-use izanagi::softbody::{Activation, NeuralLayer, NeuralNetwork, SoftBody};
+use izanagi::softbody::{Activation, CollisionPlane, NeuralLayer, NeuralNetwork, SoftBody};
 use izanagi::{Color, Engine, Vec2};
 
 fn strain_feedback_policy(muscles: usize) -> NeuralNetwork {
@@ -22,10 +23,10 @@ fn strain_feedback_policy(muscles: usize) -> NeuralNetwork {
 
 fn main() {
     let mut body = SoftBody::grid(8, 6, 28.0);
-    body.pin(0);
-    body.pin(7);
     let policy = strain_feedback_policy(body.muscle_count());
     let gravity = Vec2::new(0.0, 180.0);
+    let floor = CollisionPlane::new(Vec2::new(0.0, 150.0), Vec2::new(0.0, -1.0), 0.35)
+        .expect("floor plane is valid");
     let initial_center = body.center();
     let initial_fingerprint = body
         .positions()
@@ -39,9 +40,18 @@ fn main() {
                 e.render.resize(640, 480);
                 e.render.set_clear(Color::rgb8(7, 8, 18));
             }
-            let accepted = body.step_with_policy(&policy, 1.0 / 120.0, gravity);
+            let accepted =
+                body.step_with_policy_and_colliders(&policy, 1.0 / 120.0, gravity, &[floor]);
             assert!(accepted);
 
+            e.render.line(
+                20.0,
+                50.0 + floor.point().y,
+                620.0,
+                50.0 + floor.point().y,
+                3.0,
+                Color::rgb8(70, 80, 110),
+            );
             let positions = body.positions();
             for muscle in body.muscles() {
                 let a = positions[muscle.a];
@@ -75,6 +85,12 @@ fn main() {
         .fold(0_u64, |acc, x| acc.wrapping_mul(1099511628211).wrapping_add(x));
     assert_ne!(initial_fingerprint, final_fingerprint, "soft body did not move");
     assert!(final_center.y > initial_center.y, "gravity did not deform the lattice");
+    assert!(
+        body.positions()
+            .iter()
+            .all(|p| p.y <= floor.point().y + 0.001),
+        "lattice fell through the floor"
+    );
     println!(
         "neural soft-body ok: particles={} muscles={} center=({:.2}, {:.2})",
         body.particle_count(),

@@ -7761,3 +7761,27 @@ HuggingFace 系の `safetensors` F32 bytes で配られる。手作業で `Fixed
 network の `PartialEq`・eval・`DetHash` 一致、shape/dtype/truncation reject、
 `examples/neural_safetensors_demo.rs` で量化 policy と手書き policyが同一の
 closed-loop soft-body hash に到達することを確認。
+
+
+## 第429次：軟体の静的接触 — deterministic CollisionPlane
+
+第427次の neural soft-body は閉ループ制御と replay hash を持つ一方、世界と
+接触する面が無く、床・地形・壁のある実用場面では粒子が無限に落下した。
+`rigid` の AABB 応答をそのまま重ねると軟体の点粒子/筋拘束とは模型が合わない
+ため、最小で削除可能な形として static half-plane `CollisionPlane` を追加した。
+
+- 平面は `point + unit normal + friction` だけを持ち、normal は free space
+  側を指す。World 側に隠れ状態を作らず、step 引数の slice 順を replay contract
+  にする。平面自体も `DetHash`。
+- 応答は non-pinned 点粒子に限定: penetration を normal へ射影して除去し、
+  inward normal velocity を消し、tangential velocity を `1−friction` 倍する。
+  restitution は入れない。軟体が床で跳ね続けるより、神経筋制御の可観測な
+  下地になる静止接触を優先した。
+- kit では Verlet 後と各 muscle relaxation sweep 後に適用し、空 slice は
+  旧 `step`/`step_with_policy` と bit-identical。engine 側も同じ contract を
+  f32 semi-implicit mass-spring に置き、determinism boundary は変えない。
+
+**検証**: 床への自由落下停止、斜面の free-side 射影、摩擦 1/2 で接線速度が
+4→2、pinned particle 例外、空 collision list と legacy step の bit一致、
+collision あり closed-loop の独立2実行 bit一致、`DetHash` golden、両 example
+で lattice が床を貫通しないことを確認。
