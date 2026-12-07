@@ -1,4 +1,4 @@
-//! Neural-actuated soft-body physics in deterministic Q16.16.
+//! Neural surrogate soft-body physics in deterministic Q16.16.
 //!
 //! [`crate::verlet`] models rigid distance links. A soft body needs links that
 //! change length: muscles contract and relax under a controller. This module

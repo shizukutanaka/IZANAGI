@@ -8,7 +8,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 - **`neural` / `softbody`** — deterministic fixed-point neural inference and
-  neural-actuated soft-body physics. Dense `Network`/`Layer` evaluation uses
+  neural surrogate soft-body physics, implemented through neural-actuated muscle lattices. Dense `Network`/`Layer` evaluation uses
   exact integer accumulation in Q16.16 with saturating activations. `SoftBody`
   is a Verlet muscle lattice whose rest lengths are actuated by the fixed-width
   centroid/velocity/strain sensor layout, with `DetHash` support for replay

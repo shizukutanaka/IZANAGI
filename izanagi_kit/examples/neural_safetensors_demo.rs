@@ -1,4 +1,4 @@
-//! Load a neural soft-body controller from SafeTensors bytes and verify that
+//! Load a neural surrogate soft-body controller from SafeTensors bytes and verify that
 //! the quantized network drives the same bit-exact body as hand-written Fixed weights.
 
 use izanagi_kit::fixed::Fixed;

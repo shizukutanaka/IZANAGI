@@ -1,4 +1,4 @@
-//! Neural soft-body — a cloth-like muscle lattice driven by a tiny neural
+//! Neural surrogate soft-body — a cloth-like muscle lattice driven by a tiny neural
 //! strain-feedback controller.
 //!
 //! Each muscle strain is one network input and that muscle's actuator is the
@@ -150,7 +150,7 @@ fn main() {
         "lattice penetrated the capsule rail"
     );
     println!(
-        "neural soft-body ok: particles={} muscles={} center=({:.2}, {:.2})",
+        "neural surrogate soft-body ok: particles={} muscles={} center=({:.2}, {:.2})",
         body.particle_count(),
         body.muscle_count(),
         final_center.x,
