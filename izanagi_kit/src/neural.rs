@@ -4,9 +4,11 @@
 //! `f32`/`f64`, platform SIMD intrinsic ordering, or an external runtime. This
 //! module is the small inference substrate that can: dense layers evaluated in
 //! Q16.16 [`Fixed`], integer-only accumulation, and saturating activation
-//! functions. It is inference-only by design — training belongs offline, and
-//! the trained weights are quantised into `Fixed` before they reach the
-//! simulation.
+//! functions. Simulation-time evaluation is inference-only by design: training
+//! belongs offline, and trained weights are quantised into `Fixed` before they
+//! reach the simulation. Offline neuroevolution can still stay inside the same
+//! integer-only boundary through [`mutate_network`] and [`evolve_generation`],
+//! which use explicit seeded RNG state rather than floats or wall-clock entropy.
 //!
 //! Weights are row-major by output neuron: neuron `o` reads
 //! `weights[o * inputs + i]`. Dot products accumulate the exact Q32 products
@@ -35,6 +37,7 @@
 //! ```
 
 use crate::fixed::Fixed;
+use crate::rng::SplitMix64;
 use crate::safetensors::{self, Safetensors, Tensor};
 use crate::world_hash::{DetHash, Fnv1a};
 
@@ -420,6 +423,106 @@ impl Network {
     }
 }
 
+/// Mutate every weight and bias in a network with deterministic integer-only
+/// noise.
+///
+/// Parameters are visited in layer order, then row-major weight order, then
+/// bias order. Each value is replaced by a [`SplitMix64::gaussian_fixed`]
+/// sample centered on its current value with spread `scale`, using saturating
+/// addition at the Q16.16 range boundaries. A non-positive scale is a no-op
+/// and consumes no RNG draws. The network architecture and activations are
+/// unchanged.
+///
+/// This is not in-training inference: it is an offline/evolution-time
+/// operation whose result is still just a fixed-point [`Network`]. Because the
+/// caller supplies the RNG stream explicitly, the mutated network and stream
+/// position are pure functions of `(network, seed, draw count, scale)`.
+pub fn mutate_network(network: &Network, rng: &mut SplitMix64, scale: Fixed) -> Network {
+    let mut mutated = network.clone();
+    for layer in &mut mutated.layers {
+        for weight in &mut layer.weights {
+            let delta = rng.gaussian_fixed(Fixed::ZERO, scale);
+            *weight = weight.saturating_add(delta);
+        }
+        for bias in &mut layer.biases {
+            let delta = rng.gaussian_fixed(Fixed::ZERO, scale);
+            *bias = bias.saturating_add(delta);
+        }
+    }
+    mutated
+}
+
+/// The selected result of one deterministic `(1 + λ)` evolution generation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EvolutionStep {
+    /// Network to carry into the next generation: the best mutant when it
+    /// strictly improved fitness, otherwise a clone of the previous champion.
+    pub network: Network,
+    /// Fitness of `network`.
+    pub fitness: Fixed,
+    /// Whether the champion was replaced by a strictly fitter mutant.
+    pub improved: bool,
+    /// Best fitness among the mutants evaluated in this generation, even when
+    /// it did not beat the champion.
+    pub best_mutant_fitness: Fixed,
+}
+
+/// Run one deterministic `(1 + λ)` evolution generation over network weights.
+///
+/// `population` is λ: that many mutants are generated in order by
+/// [`mutate_network`], evaluated with `fitness`, and the first strictly best
+/// mutant is compared with the champion. Ties keep the earlier mutant, and a
+/// mutant equal to the champion does not replace it; both rules prevent
+/// hidden drift. Returns `None` for `population == 0`.
+///
+/// The fitness closure must itself be deterministic for replay-sensitive use:
+/// the same network must always receive the same score. It is called exactly
+/// `population` times, in mutant generation order. Selection uses only fixed
+/// integer comparisons and explicit RNG state, so repeating the same seed,
+/// champion, initial champion fitness, scale, population and fitness function
+/// reproduces the same generation bit-for-bit.
+pub fn evolve_generation<F>(
+    rng: &mut SplitMix64,
+    champion: &Network,
+    champion_fitness: Fixed,
+    scale: Fixed,
+    population: usize,
+    mut fitness: F,
+) -> Option<EvolutionStep>
+where
+    F: FnMut(&Network) -> Fixed,
+{
+    if population == 0 {
+        return None;
+    }
+    let mut best_mutant: Option<Network> = None;
+    let mut best_mutant_fitness = Fixed::MIN;
+    for _ in 0..population {
+        let mutant = mutate_network(champion, rng, scale);
+        let mutant_fitness = fitness(&mutant);
+        if best_mutant.is_none() || mutant_fitness > best_mutant_fitness {
+            best_mutant = Some(mutant);
+            best_mutant_fitness = mutant_fitness;
+        }
+    }
+    let best_mutant = best_mutant?;
+    if best_mutant_fitness > champion_fitness {
+        Some(EvolutionStep {
+            network: best_mutant,
+            fitness: best_mutant_fitness,
+            improved: true,
+            best_mutant_fitness,
+        })
+    } else {
+        Some(EvolutionStep {
+            network: champion.clone(),
+            fitness: champion_fitness,
+            improved: false,
+            best_mutant_fitness,
+        })
+    }
+}
+
 impl DetHash for Network {
     fn det_hash(&self, h: &mut Fnv1a) {
         h.write_u64(self.input_width as u64);
@@ -433,6 +536,7 @@ impl DetHash for Network {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rng::SplitMix64;
     use crate::world_hash::hash_state;
 
     fn f(num: i32, den: i32) -> Fixed {
@@ -679,6 +783,121 @@ mod tests {
         typed.extend_from_slice(&wrong_dtype);
         typed.extend_from_slice(&wrong_dtype);
         assert!(layer_from_safetensors(&typed, "w", "b", Activation::Identity).is_none());
+    }
+
+    fn scalar_network() -> Network {
+        let layer = Layer::new(1, 1, &[Fixed::ONE], &[Fixed::ZERO], Activation::Identity)
+            .expect("scalar layer is valid");
+        Network::new(1, vec![layer]).expect("scalar network is valid")
+    }
+
+    fn scalar_fitness(network: &Network) -> Fixed {
+        network
+            .eval(&[Fixed::ONE])
+            .expect("scalar network accepts one input")[0]
+    }
+
+    fn evolve_scalar(seed: u64) -> (Network, Fixed, usize) {
+        let mut rng = SplitMix64::new(seed);
+        let mut champion = scalar_network();
+        let mut champion_fitness = scalar_fitness(&champion);
+        let mut improvements = 0;
+        for _ in 0..8 {
+            let step = evolve_generation(
+                &mut rng,
+                &champion,
+                champion_fitness,
+                f(1, 8),
+                6,
+                scalar_fitness,
+            )
+            .expect("non-zero population");
+            champion = step.network;
+            champion_fitness = step.fitness;
+            improvements += usize::from(step.improved);
+        }
+        (champion, champion_fitness, improvements)
+    }
+
+    #[test]
+    fn mutation_is_seeded_deterministic_and_shape_preserving() {
+        let network = scalar_network();
+        let mut rng_a = SplitMix64::new(42);
+        let mut rng_b = SplitMix64::new(42);
+        let mutated_a = mutate_network(&network, &mut rng_a, f(1, 4));
+        let mutated_b = mutate_network(&network, &mut rng_b, f(1, 4));
+        assert_eq!(mutated_a, mutated_b);
+        assert_eq!(rng_a.state(), rng_b.state());
+        assert_ne!(mutated_a, network);
+        assert_eq!(mutated_a.input_width(), network.input_width());
+        assert_eq!(mutated_a.output_width(), network.output_width());
+        assert_eq!(mutated_a.parameter_count(), network.parameter_count());
+    }
+
+    #[test]
+    fn zero_scale_mutation_is_a_draw_free_noop() {
+        let network = scalar_network();
+        let mut rng = SplitMix64::new(42);
+        let state = rng.state();
+        let mutated = mutate_network(&network, &mut rng, Fixed::ZERO);
+        assert_eq!(mutated, network);
+        assert_eq!(rng.state(), state);
+    }
+
+    #[test]
+    fn evolution_improves_scalar_fitness_and_replays_bit_identically() {
+        let initial = scalar_fitness(&scalar_network());
+        let (network_a, fitness_a, improvements_a) = evolve_scalar(7);
+        let (network_b, fitness_b, improvements_b) = evolve_scalar(7);
+        assert_eq!(network_a, network_b);
+        assert_eq!(fitness_a, fitness_b);
+        assert_eq!(improvements_a, improvements_b);
+        assert_eq!(hash_state(&network_a), hash_state(&network_b));
+        assert!(
+            improvements_a > 0,
+            "seeded search should improve the scalar oracle"
+        );
+        assert!(
+            fitness_a > initial,
+            "fitness {fitness_a:?} did not improve over {initial:?}"
+        );
+    }
+
+    #[test]
+    fn equal_fitness_mutant_does_not_replace_champion() {
+        let champion = scalar_network();
+        let champion_fitness = scalar_fitness(&champion);
+        let mut rng = SplitMix64::new(42);
+        let step = evolve_generation(
+            &mut rng,
+            &champion,
+            champion_fitness,
+            Fixed::ZERO,
+            1,
+            scalar_fitness,
+        )
+        .expect("non-zero population");
+        assert!(!step.improved);
+        assert_eq!(step.network, champion);
+        assert_eq!(step.fitness, champion_fitness);
+        assert_eq!(step.best_mutant_fitness, champion_fitness);
+    }
+
+    #[test]
+    fn evolution_rejects_empty_population_without_drawing() {
+        let champion = scalar_network();
+        let mut rng = SplitMix64::new(42);
+        let state = rng.state();
+        assert!(evolve_generation(
+            &mut rng,
+            &champion,
+            scalar_fitness(&champion),
+            f(1, 8),
+            0,
+            scalar_fitness,
+        )
+        .is_none());
+        assert_eq!(rng.state(), state);
     }
 
     #[test]

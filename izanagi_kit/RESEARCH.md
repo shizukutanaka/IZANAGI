@@ -7900,3 +7900,38 @@ platform、横たわった柱のような有限長の形状を表せなかった
 挙動、tangential friction、body-wide/per-muscle contact normal、pinned
 例外、capsule を含む mixed closed-loop の独立2実行一致、`DetHash` golden、
 public API pin、両 example の rail 非貫通と再現性。
+
+
+## 第434次：seeded policy evolution — deterministic neuroevolution
+
+第433次までで neural soft-body は推論・学習済み重み入力・接触環境・触覚
+を持ったが、controller を作る手段は手書き policy か外部学習だけだった。
+外部学習に依存すると、小さな gameplay prototype でも浮動小数点 runtime
+と乱数管理が simulation の外へ逃げる。そこで「学習を simulation-time
+推論へ混入させない」という第427次の境界は保ったまま、offline search だ
+けを integer-only primitive として `neural` に追加した。
+
+- `mutate_network` — 全 weight/bias を layer 順・row-major 順・bias 順に
+  走査し、現在値を中心とする `SplitMix64::gaussian_fixed` の Bates 近似ノイズ を saturating
+  addition で足す。RNG は caller が渡す明示 stream で、wall clock も thread
+  state も使わない。非正 scale は no-op で draw も消費しない。architecture
+  と activation は変えず、結果は通常の fixed-point `Network` のまま。
+- `evolve_generation` — `(1 + λ)` evolutionary strategy。λ 個の mutant
+  を生成順に評価し、fitness が最も高い最初の mutant だけを champion と
+  比較する。mutant 同士の tie は先勝ち、champion との tie は champion
+  維持なので、等点 random walk による隠れ drift がない。fitness closure
+  はちょうど λ 回呼ばれ、replay 用途では同じ network に同じ score を返す
+  ことが contract。
+- engine 側には複製しない。これは presentation/runtime API ではなく、
+  deterministic kit 側の offline optimization boundary。得られた network
+  は従来どおり SafeTensors 量子化済み policy と同じ inference path に載る。
+- `examples/neural_evolution_demo.rs` は zero policy から始めた三角
+  crawler を床の closed-loop simulation で評価し、左方向移動量を fitness
+  にする。直線 chain では全接点が同時に床へ残りやすいが、三角 body は
+  形状変化で接点荷重を偏らせられるため、20 generation × λ6 だけで受動
+  rollout のほぼゼロな移動量から意味のある crawl へ改善する。
+
+**検証**: seeded mutation の network/RNG state 一致、zero-scale no-op が
+draw を消費しないこと、scalar oracle での fitness 改善、evolution 全体の
+独立2実行 bit 一致、空 population 拒否が draw-free、crawler example の
+fitness 改善・床非貫通・policy/body hash 再現、public API pin。
