@@ -7736,3 +7736,28 @@ PARSERS 不変・決定性ハッシュ不変。
 pin 不動、sensor 値、policy shape 拒否の非破壊性、独立2実行 bit 一致、
 `DetHash` 位置/actuation 感度。engine 側は半陰的オイラー、筋力の作用・
 反作用、同機種固定step replay、描画付き headless example。
+
+
+## 第428次：学習済み重みの deterministic 入力路 — SafeTensors quantization
+
+第427次で推論層は integer-only になったが、実用の checkpoint は PyTorch /
+HuggingFace 系の `safetensors` F32 bytes で配られる。手作業で `Fixed` を
+書く小さなデモとは別に、学習済み policy をそのままシミュレーションへ
+入れる deterministic quantization 境界が必要だった。
+
+- `fixed_from_f32_bits` — IEEE-754 binary32 を浮動小数点命令なしで
+  Q16.16 へ変換。sign/exponent/mantissa を整数で分解し、round-to-nearest-even
+  で 1 量子へ丸め、範囲外の有限値は飽和、NaN/inf は reject、subnormal は
+  1 量子未満なのでゼロ。同じ input bytes は全機種で同じ raw weight になる。
+- `layer_from_safetensors` / `network_from_safetensors` — 既存 `safetensors`
+  parser の tensor descriptor/raw bytes から PyTorch `Linear` layout
+  `[outputs, inputs]` + bias `[outputs]` を検証して dense layer chain を組み立てる。
+  dtype不一致、shape不一致、truncated data、空 layer list は `None`。
+- engine 側には複製しない。bit-exact な学習済み policy は kit を authoritative
+  layer に置き、float presentation はこれまでどおり境界の外側。
+
+**検証**: 0/±1/0.5/±max/subnormal/NaN/inf の bit-level oracle、丸め tie-even と
+その 1 ulp 上、SafeTensors fixture から読んだ layer/network と手書き Fixed
+network の `PartialEq`・eval・`DetHash` 一致、shape/dtype/truncation reject、
+`examples/neural_safetensors_demo.rs` で量化 policy と手書き policyが同一の
+closed-loop soft-body hash に到達することを確認。

@@ -12,6 +12,9 @@
 //! `weights[o * inputs + i]`. Dot products accumulate the exact Q32 products
 //! in `i128` and round once at the end, rather than rounding every
 //! multiplication; the trace remains a pure function of weights and inputs.
+//! Offline-trained PyTorch-style `Linear` weights can cross the boundary from
+//! SafeTensors F32 bytes through integer-only round-to-nearest-even
+//! quantization (`network_from_safetensors`).
 //!
 //! ```
 //! use izanagi_kit::fixed::Fixed;
@@ -32,6 +35,7 @@
 //! ```
 
 use crate::fixed::Fixed;
+use crate::safetensors::{self, Safetensors, Tensor};
 use crate::world_hash::{DetHash, Fnv1a};
 
 /// Activation applied to each neuron output.
@@ -85,6 +89,66 @@ pub fn tanh(x: Fixed) -> Fixed {
     (e - Fixed::ONE).div(e + Fixed::ONE)
 }
 
+/// Quantize one IEEE-754 binary32 value to Q16.16 without executing any
+/// floating-point instructions.
+///
+/// The conversion is round-to-nearest-even in units of one Q16.16 quantum and
+/// saturates finite values outside the representable range. NaN and infinity
+/// are rejected as `None`; subnormals are far below one quantum and quantize
+/// to zero. This is the deterministic boundary at which offline-trained `f32`
+/// weights enter the integer-only simulation.
+pub fn fixed_from_f32_bits(bits: u32) -> Option<Fixed> {
+    let negative = bits & 0x8000_0000 != 0;
+    let exponent = ((bits >> 23) & 0xff) as i32;
+    let fraction = u64::from(bits & 0x007f_ffff);
+    if exponent == 0xff {
+        return None;
+    }
+    if exponent == 0 {
+        return Some(Fixed::ZERO);
+    }
+
+    let mantissa = (1_u64 << 23) | fraction;
+    // value * 2^16 = mantissa * 2^(exponent - 127 - 23 + 16).
+    let shift = exponent - 134;
+    let magnitude = if shift >= 8 {
+        u64::MAX
+    } else if shift >= 0 {
+        mantissa << (shift as u32)
+    } else {
+        shr_round_even(mantissa, (-shift) as u32)
+    };
+
+    if negative {
+        if magnitude >= 2_147_483_648 {
+            Some(Fixed::MIN)
+        } else {
+            Some(Fixed::from_raw(-(magnitude as i32)))
+        }
+    } else if magnitude > i32::MAX as u64 {
+        Some(Fixed::MAX)
+    } else {
+        Some(Fixed::from_raw(magnitude as i32))
+    }
+}
+
+fn shr_round_even(value: u64, shift: u32) -> u64 {
+    if shift == 0 {
+        return value;
+    }
+    if shift >= 64 {
+        return 0;
+    }
+    let base = value >> shift;
+    let remainder = value & ((1_u64 << shift) - 1);
+    let half = 1_u64 << (shift - 1);
+    if remainder > half || (remainder == half && base & 1 == 1) {
+        base + 1
+    } else {
+        base
+    }
+}
+
 /// Convert an exact Q32 accumulator to Q16.16 with the same floor rounding as
 /// [`Fixed::mul`], saturating to the representable Q16.16 range.
 fn fixed_from_wide(raw: i128) -> Fixed {
@@ -96,6 +160,103 @@ fn fixed_from_wide(raw: i128) -> Fixed {
     } else {
         Fixed::from_raw(shifted as i32)
     }
+}
+
+fn tensor_element_count(shape: &[u64]) -> Option<usize> {
+    let mut count = 1_usize;
+    for &dimension in shape {
+        count = count.checked_mul(usize::try_from(dimension).ok()?)?;
+    }
+    Some(count)
+}
+
+fn find_tensor<'a>(tensors: &'a [Tensor], name: &str) -> Option<&'a Tensor> {
+    tensors.iter().find(|t| t.name == name)
+}
+
+fn quantized_tensor(archive: &Safetensors<'_>, tensor: &Tensor) -> Option<Vec<Fixed>> {
+    if tensor.dtype != "F32" {
+        return None;
+    }
+    let elements = tensor_element_count(&tensor.shape)?;
+    let byte_len = elements.checked_mul(4)?;
+    let data = archive.tensor_data(tensor)?;
+    if data.len() != byte_len {
+        return None;
+    }
+    let mut out = Vec::with_capacity(elements);
+    for bytes in data.chunks_exact(4) {
+        out.push(fixed_from_f32_bits(u32::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3],
+        ]))?);
+    }
+    Some(out)
+}
+
+fn layer_from_tensors(
+    archive: &Safetensors<'_>,
+    tensors: &[Tensor],
+    weight_name: &str,
+    bias_name: &str,
+    activation: Activation,
+) -> Option<Layer> {
+    let weight = find_tensor(tensors, weight_name)?;
+    let bias = find_tensor(tensors, bias_name)?;
+    if weight.shape.len() != 2 || bias.shape.len() != 1 || bias.shape[0] != weight.shape[0] {
+        return None;
+    }
+    let outputs = usize::try_from(weight.shape[0]).ok()?;
+    let inputs = usize::try_from(weight.shape[1]).ok()?;
+    let weights = quantized_tensor(archive, weight)?;
+    let biases = quantized_tensor(archive, bias)?;
+    Layer::new(inputs, outputs, &weights, &biases, activation)
+}
+
+/// Load one dense layer from a SafeTensors archive.
+///
+/// `weight_name` must name an F32 tensor of shape `[outputs, inputs]` (the
+/// PyTorch `Linear` layout) and `bias_name` an F32 tensor of shape
+/// `[outputs]`. Values are quantized by [`fixed_from_f32_bits`], so loading
+/// the same bytes is bit-identical on every platform. Truncated archives,
+/// missing tensors, other dtypes, NaN and infinity are rejected as `None`.
+pub fn layer_from_safetensors(
+    bytes: &[u8],
+    weight_name: &str,
+    bias_name: &str,
+    activation: Activation,
+) -> Option<Layer> {
+    let archive = safetensors::parse(bytes)?;
+    let tensors = archive.tensors();
+    layer_from_tensors(&archive, &tensors, weight_name, bias_name, activation)
+}
+
+/// Load a dense feed-forward network from a SafeTensors archive.
+///
+/// Each entry in `layers` is `(weight tensor name, bias tensor name,
+/// activation)` in evaluation order. The input width is inferred from the
+/// first weight matrix, adjacent shapes must chain exactly, and an empty layer
+/// list is rejected because it would not determine an input width.
+pub fn network_from_safetensors(
+    bytes: &[u8],
+    layers: &[(&str, &str, Activation)],
+) -> Option<Network> {
+    if layers.is_empty() {
+        return None;
+    }
+    let archive = safetensors::parse(bytes)?;
+    let tensors = archive.tensors();
+    let mut loaded = Vec::with_capacity(layers.len());
+    for &(weight_name, bias_name, activation) in layers {
+        loaded.push(layer_from_tensors(
+            &archive,
+            &tensors,
+            weight_name,
+            bias_name,
+            activation,
+        )?);
+    }
+    let input_width = loaded.first()?.inputs();
+    Network::new(input_width, loaded)
 }
 
 /// One dense neural-network layer.
@@ -346,6 +507,178 @@ mod tests {
         assert_eq!(Activation::Relu.apply(f(-3, 2)), Fixed::ZERO);
         assert_eq!(Activation::Relu.apply(f(3, 2)), f(3, 2));
         assert_eq!(Activation::Identity.apply(f(-3, 2)), f(-3, 2));
+    }
+
+    fn f32_bytes(values: &[f32]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for &value in values {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        out
+    }
+
+    fn one_layer_safetensors() -> Vec<u8> {
+        let weights = f32_bytes(&[2.0, -1.0, -1.0, 3.0]);
+        let biases = f32_bytes(&[0.5, -0.25]);
+        let header = r#"{"layer0.weight":{"dtype":"F32","shape":[2,2],"data_offsets":[0,16]},"layer0.bias":{"dtype":"F32","shape":[2],"data_offsets":[16,24]}}"#;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(header.as_bytes());
+        bytes.extend_from_slice(&weights);
+        bytes.extend_from_slice(&biases);
+        bytes
+    }
+
+    #[test]
+    fn f32_bits_quantize_without_float_execution() {
+        assert_eq!(fixed_from_f32_bits(0.0f32.to_bits()), Some(Fixed::ZERO));
+        assert_eq!(fixed_from_f32_bits(1.0f32.to_bits()), Some(Fixed::ONE));
+        assert_eq!(fixed_from_f32_bits(0.5f32.to_bits()), Some(f(1, 2)));
+        assert_eq!(
+            fixed_from_f32_bits((-1.0f32).to_bits()),
+            Some(Fixed::from_int(-1))
+        );
+        assert_eq!(fixed_from_f32_bits(f32::MAX.to_bits()), Some(Fixed::MAX));
+        assert_eq!(fixed_from_f32_bits((-f32::MAX).to_bits()), Some(Fixed::MIN));
+        assert_eq!(fixed_from_f32_bits(1_u32), Some(Fixed::ZERO));
+        assert_eq!(fixed_from_f32_bits(f32::NAN.to_bits()), None);
+        assert_eq!(fixed_from_f32_bits(f32::INFINITY.to_bits()), None);
+        assert_eq!(fixed_from_f32_bits(f32::NEG_INFINITY.to_bits()), None);
+    }
+
+    #[test]
+    fn f32_quantization_rounds_to_nearest_even() {
+        // Half a Q16 quantum above exactly 2.0: the lower neighbor has an even
+        // raw mantissa, so the tie rounds down.
+        let tie_down = 2.0f32 + f32::from_bits(0x3700_0000);
+        assert_eq!(
+            fixed_from_f32_bits(tie_down.to_bits()),
+            Some(Fixed::from_int(2))
+        );
+        // One ulp above that tie crosses the midpoint and rounds up one quantum.
+        let above_tie = f32::from_bits(tie_down.to_bits() + 1);
+        assert_eq!(
+            fixed_from_f32_bits(above_tie.to_bits()),
+            Some(Fixed::from_int(2) + Fixed::from_raw(1))
+        );
+    }
+
+    #[test]
+    fn safetensors_layer_loads_pytorch_linear_layout() {
+        let bytes = one_layer_safetensors();
+        let layer =
+            layer_from_safetensors(&bytes, "layer0.weight", "layer0.bias", Activation::Identity)
+                .expect("fixture layer is valid");
+        let manual = Layer::new(
+            2,
+            2,
+            &[
+                Fixed::from_int(2),
+                Fixed::from_int(-1),
+                Fixed::from_int(-1),
+                Fixed::from_int(3),
+            ],
+            &[f(1, 2), f(-1, 4)],
+            Activation::Identity,
+        )
+        .expect("manual layer is valid");
+        assert_eq!(layer, manual);
+        assert_eq!(
+            layer.eval(&[Fixed::from_int(3), Fixed::from_int(2)]),
+            Some(vec![f(9, 2), f(11, 4)])
+        );
+    }
+
+    #[test]
+    fn safetensors_network_infers_input_width_and_hashes_like_manual() {
+        let bytes = one_layer_safetensors();
+        let loaded = network_from_safetensors(
+            &bytes,
+            &[("layer0.weight", "layer0.bias", Activation::Identity)],
+        )
+        .expect("fixture network is valid");
+        assert_eq!(loaded.input_width(), 2);
+        assert_eq!(loaded.output_width(), 2);
+        let manual_layer = Layer::new(
+            2,
+            2,
+            &[
+                Fixed::from_int(2),
+                Fixed::from_int(-1),
+                Fixed::from_int(-1),
+                Fixed::from_int(3),
+            ],
+            &[f(1, 2), f(-1, 4)],
+            Activation::Identity,
+        )
+        .expect("manual layer is valid");
+        let manual = Network::new(2, vec![manual_layer]).expect("manual network is valid");
+        assert_eq!(loaded, manual);
+        assert_eq!(hash_state(&loaded), hash_state(&manual));
+    }
+
+    fn two_layer_safetensors() -> Vec<u8> {
+        let header = r#"{"layer0.weight":{"dtype":"F32","shape":[2,2],"data_offsets":[0,16]},"layer0.bias":{"dtype":"F32","shape":[2],"data_offsets":[16,24]},"layer1.weight":{"dtype":"F32","shape":[1,2],"data_offsets":[24,32]},"layer1.bias":{"dtype":"F32","shape":[1],"data_offsets":[32,36]}}"#;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(header.as_bytes());
+        bytes.extend_from_slice(&f32_bytes(&[2.0, -1.0, -1.0, 3.0]));
+        bytes.extend_from_slice(&f32_bytes(&[0.5, -0.25]));
+        bytes.extend_from_slice(&f32_bytes(&[0.5, 0.5]));
+        bytes.extend_from_slice(&f32_bytes(&[0.0]));
+        bytes
+    }
+
+    #[test]
+    fn safetensors_network_chains_multiple_layers() {
+        let bytes = two_layer_safetensors();
+        let network = network_from_safetensors(
+            &bytes,
+            &[
+                ("layer0.weight", "layer0.bias", Activation::Identity),
+                ("layer1.weight", "layer1.bias", Activation::Identity),
+            ],
+        )
+        .expect("two-layer fixture is valid");
+        assert_eq!(network.input_width(), 2);
+        assert_eq!(network.output_width(), 1);
+        assert_eq!(network.layer_count(), 2);
+        assert_eq!(
+            network.eval(&[Fixed::from_int(3), Fixed::from_int(2)]),
+            Some(vec![f(29, 8)])
+        );
+    }
+
+    #[test]
+    fn safetensors_loader_rejects_bad_shapes_types_and_data() {
+        let bytes = one_layer_safetensors();
+        assert!(network_from_safetensors(&bytes, &[]).is_none());
+        assert!(
+            layer_from_safetensors(&bytes, "missing", "layer0.bias", Activation::Identity)
+                .is_none()
+        );
+        assert!(
+            layer_from_safetensors(&bytes, "layer0.weight", "missing", Activation::Identity)
+                .is_none()
+        );
+        let mut truncated = bytes.clone();
+        truncated.pop();
+        assert!(layer_from_safetensors(
+            &truncated,
+            "layer0.weight",
+            "layer0.bias",
+            Activation::Identity
+        )
+        .is_none());
+
+        let wrong_dtype = f32_bytes(&[1.0]);
+        let header = br#"{"w":{"dtype":"I32","shape":[1,1],"data_offsets":[0,4]},"b":{"dtype":"F32","shape":[1],"data_offsets":[4,8]}}"#;
+        let mut typed = Vec::new();
+        typed.extend_from_slice(&(header.len() as u64).to_le_bytes());
+        typed.extend_from_slice(header);
+        typed.extend_from_slice(&wrong_dtype);
+        typed.extend_from_slice(&wrong_dtype);
+        assert!(layer_from_safetensors(&typed, "w", "b", Activation::Identity).is_none());
     }
 
     #[test]
