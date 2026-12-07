@@ -7706,3 +7706,33 @@ PARSERS 不変・決定性ハッシュ不変。
   packageability 段の途中でランタイム再起動により中断されログを喪失した
   ため、同段は gate 自身のコマンドを同一ツリーで個別に再実行して green
   を確認した(それ以前の段は中断前の一括実行ログで green を確認済み)。
+
+
+## 第427次：固定小数点ニューラル推論と神経軟体物理 — neural・softbody
+
+衝突応答(`rigid`)と制御系(`spring`/`pid`/`ik`)は揃っていたが、ゲームAIの
+学習済み方策をシミュレーション内で bit-exact に評価する層が無く、軟体は
+受動 Verlet のままだった。Jakobsen (2001) の position-based constraint
+緩和、PBD 系 muscle actuation、固定小数点 NN inference の組合せとして
+`neural` と `softbody` を追加した。
+
+- `neural` — dense feed-forward inference: Q16.16 の affine 層は bias を
+  Q32 域へ移して全積和を i128 exact accumulation し、最後に丸める。
+  activation は identity/tanh/ReLU。tanh は `(e^{2x}−1)/(e^{2x}+1)` を
+  既存 `Fixed::exp` で評価し、±8 では Q16.16 の分解能では既に ±1 と
+  区別できないため明示的に飽和。学習は外部・推論のみ deterministic。
+- `softbody` — Verlet 粒子 + actuated muscle: positive output は rest
+  length を縮め、negative output は緩める。sensor layout は centroid x/y、
+  mean implicit velocity x/y、muscle insertion order の passive strain
+  `(len−rest)/rest` に固定し、`(4+m) inputs → m outputs` 以外の policy は
+  body を変更せず拒否。constraint relaxation は insertion order、`World`
+  状態は positions/previous/pins/muscles 全て `DetHash`。
+- engine 側は同じ sensor/actuator 契約を f32 の gameplay layer として
+  `izanagi::softbody` に実装し、bit-exact replay が必要な場合は kit 側を
+  authoritative state にする determinism boundary を維持した。
+
+**検証**: tanh を f64 oracle と Q16.16 量子許容で照合、exact accumulation、
+層 shape 接続、自由落下解析解 `g·n(n+1)/2`、actuated rest への収束、
+pin 不動、sensor 値、policy shape 拒否の非破壊性、独立2実行 bit 一致、
+`DetHash` 位置/actuation 感度。engine 側は半陰的オイラー、筋力の作用・
+反作用、同機種固定step replay、描画付き headless example。

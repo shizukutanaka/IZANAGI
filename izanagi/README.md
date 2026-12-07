@@ -63,6 +63,7 @@ cargo run --example hello              # 3-line hello world
 cargo run --example pong               # complete Pong, ~100 lines
 cargo run --example pong -- --terminal # play it in your terminal
 cargo run --example particles          # 500 particles/sec, gravity, fade
+cargo run --example neural_softbody # neural-actuated soft-body lattice
 cargo run --example platformer         # gravity + jumping + swept-AABB
 cargo run --example roguelike          # BSP map, combat, screen-shake
 cargo run --example world              # tilemap + camera + sprite-anim
@@ -71,7 +72,7 @@ cargo run --example world              # tilemap + camera + sprite-anim
 The terminal backend renders 24-bit colored half-blocks (`▀`) with ANSI escape
 sequences. No window system required.
 
-## Modules (25 total)
+## Modules (26 total)
 
 | Module | Purpose |
 | --- | --- |
@@ -93,6 +94,7 @@ sequences. No window system required.
 | `math` | `Vec2`, `Vec3`, `Mat3`, `Rect` with operator overloads |
 | `collide` | AABB, swept AABB, ray, circle |
 | `physics` | `Body`, `Physics` — gravity, rigid-body-lite AABB response |
+| `softbody` | `SoftBody`, `Muscle`, fixed-width neural actuation for mass-spring bodies |
 | `ease` | linear, quad, cubic, back, elastic, bounce, smoothstep |
 | `rng` | xorshift64, deterministic |
 | `save` | versioned binary save format |
@@ -102,7 +104,7 @@ sequences. No window system required.
 
 ## Quality
 
-- **200+ tests** — unit + integration (incl. property-based and fuzz rounds) + benchmark + doctest
+- **250+ tests** — unit + integration (incl. property-based and fuzz rounds) + benchmark + doctest
 - **0 warnings**, **0 dependencies**, **`cargo fmt --check` passes**
 - **MSRV: Rust 1.65**
 - **~9,000 LOC total** (5,900+ source + 1,500+ examples + 1,800+ tests)

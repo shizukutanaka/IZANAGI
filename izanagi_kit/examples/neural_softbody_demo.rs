@@ -1,0 +1,68 @@
+//! Neural soft-body demo: a closed-loop muscle lattice driven by fixed-point
+//! neural inference.
+//!
+//! The policy is deliberately tiny and inspectable rather than a black-box
+//! checkpoint: each muscle's strain sensor feeds its actuator through one
+//! tanh neuron. A stretched muscle contracts; a compressed muscle relaxes.
+//! Two independent runs are then compared bit-for-bit and the final state hash
+//! is printed.
+
+use izanagi_kit::fixed::Fixed;
+use izanagi_kit::neural::{Activation, Layer, Network};
+use izanagi_kit::softbody::SoftBody;
+use izanagi_kit::vec::Vec2;
+use izanagi_kit::world_hash::hash_state;
+
+fn strain_feedback_policy(muscles: usize) -> Network {
+    let inputs = 4 + muscles;
+    let mut weights = vec![Fixed::ZERO; inputs * muscles];
+    for muscle in 0..muscles {
+        weights[muscle * inputs + 4 + muscle] = Fixed::ONE;
+    }
+    let layer = Layer::new(
+        inputs,
+        muscles,
+        &weights,
+        &vec![Fixed::ZERO; muscles],
+        Activation::Tanh,
+    )
+    .expect("demo policy shape is valid");
+    Network::new(inputs, vec![layer]).expect("demo network shape is valid")
+}
+
+fn run() -> (u64, SoftBody) {
+    let mut body = SoftBody::grid(5, 4, Fixed::from_int(2));
+    body.pin(0);
+    body.pin(4);
+    let policy = strain_feedback_policy(body.muscle_count());
+    let gravity = Vec2::new(Fixed::ZERO, Fixed::from_ratio(1, 16));
+    for _ in 0..120 {
+        assert!(body.step_with_policy(&policy, gravity, Fixed::from_ratio(9, 10), 4));
+    }
+    (hash_state(&body), body)
+}
+
+fn main() {
+    let (hash_a, body_a) = run();
+    let (hash_b, body_b) = run();
+    assert_eq!(hash_a, hash_b, "neural soft-body replay diverged");
+    assert_eq!(body_a, body_b);
+    assert_ne!(
+        body_a.positions(),
+        SoftBody::grid(5, 4, Fixed::from_int(2)).positions()
+    );
+    assert_eq!(body_a.positions()[0], Vec2::ZERO);
+    assert_eq!(
+        body_a.positions()[4],
+        Vec2::new(Fixed::from_int(8), Fixed::ZERO)
+    );
+    let center = body_a.center();
+    assert!(center.y > Fixed::ZERO, "gravity did not deform the lattice");
+    println!(
+        "neural soft-body ok: particles={} muscles={} hash={hash_a:016x} center_raw=({}, {})",
+        body_a.particle_count(),
+        body_a.muscle_count(),
+        center.x.raw(),
+        center.y.raw()
+    );
+}
