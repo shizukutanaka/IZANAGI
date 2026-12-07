@@ -135,7 +135,7 @@
 //! - [`neural`] — fixed-point dense feed-forward neural inference with exact
 //!   integer accumulation, saturating activations, SafeTensors quantization,
 //!   and seeded integer-only `(1 + λ)` policy evolution.
-//! - [`softbody`] — Verlet muscle lattice whose neural controller maps fixed
+//! - [`softbody`] — neural surrogate soft-body muscle lattice whose neural controller maps fixed
 //!   centroid/velocity/strain sensors to actuated rest lengths, with
 //!   deterministic static planes/circles/capsules and optional body-wide or
 //!   per-muscle tactile contact sensing for floors, walls, slopes, rounded

@@ -1,4 +1,4 @@
-//! Deterministic neural soft-body evolution demo.
+//! Deterministic neural surrogate soft-body evolution demo.
 //!
 //! A triangular crawler starts with a zero contact-aware policy. Seeded
 //! `(1 + λ)` generations mutate the fixed-point network, evaluate each mutant

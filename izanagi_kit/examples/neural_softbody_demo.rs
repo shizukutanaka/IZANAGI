@@ -1,4 +1,4 @@
-//! Neural soft-body demo: a closed-loop muscle lattice driven by fixed-point
+//! Neural surrogate soft-body demo: a closed-loop muscle lattice driven by fixed-point
 //! neural inference, colliding deterministically with a static floor, a
 //! rounded post and a finite capsule rail.
 //!
@@ -82,7 +82,7 @@ fn run() -> (u64, SoftBody) {
 fn main() {
     let (hash_a, body_a) = run();
     let (hash_b, body_b) = run();
-    assert_eq!(hash_a, hash_b, "neural soft-body replay diverged");
+    assert_eq!(hash_a, hash_b, "neural surrogate soft-body replay diverged");
     assert_eq!(body_a, body_b);
     assert_ne!(
         body_a.positions(),
@@ -127,7 +127,7 @@ fn main() {
         "lattice fell through the floor"
     );
     println!(
-        "neural soft-body ok: particles={} muscles={} hash={hash_a:016x} center_raw=({}, {})",
+        "neural surrogate soft-body ok: particles={} muscles={} hash={hash_a:016x} center_raw=({}, {})",
         body_a.particle_count(),
         body_a.muscle_count(),
         center.x.raw(),

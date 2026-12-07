@@ -12,7 +12,7 @@ below since its actual content is unknown. Everything below is what
 changed in this session.
 
 ### Added
-- **`softbody`** — neural-actuated mass-spring soft bodies for gameplay.
+- **`softbody`** — neural surrogate soft-body physics for gameplay, implemented as neural-actuated mass-spring soft bodies.
   `SoftBody` combines semi-implicit particles with `Muscle` springs whose
   rest lengths are driven by dense `NeuralNetwork` inference. The controller
   layout is fixed (centroid, mean velocity, per-muscle strain) and matches the

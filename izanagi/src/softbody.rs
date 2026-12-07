@@ -1,4 +1,4 @@
-//! Neural-actuated soft-body physics for real-time gameplay.
+//! Neural surrogate soft-body physics for real-time gameplay.
 //!
 //! This is the presentation-side counterpart of `izanagi_kit::softbody`: a
 //! small mass–spring soft body whose muscles are driven by a feed-forward

@@ -7708,7 +7708,7 @@ PARSERS 不変・決定性ハッシュ不変。
   を確認した(それ以前の段は中断前の一括実行ログで green を確認済み)。
 
 
-## 第427次：固定小数点ニューラル推論と神経軟体物理 — neural・softbody
+## 第427次：固定小数点ニューラル推論と神経サロゲート軟体物理 — neural・softbody
 
 衝突応答(`rigid`)と制御系(`spring`/`pid`/`ik`)は揃っていたが、ゲームAIの
 学習済み方策をシミュレーション内で bit-exact に評価する層が無く、軟体は
@@ -7765,7 +7765,7 @@ closed-loop soft-body hash に到達することを確認。
 
 ## 第429次：軟体の静的接触 — deterministic CollisionPlane
 
-第427次の neural soft-body は閉ループ制御と replay hash を持つ一方、世界と
+第427次の neural surrogate soft-body は閉ループ制御と replay hash を持つ一方、世界と
 接触する面が無く、床・地形・壁のある実用場面では粒子が無限に落下した。
 `rigid` の AABB 応答をそのまま重ねると軟体の点粒子/筋拘束とは模型が合わない
 ため、最小で削除可能な形として static half-plane `CollisionPlane` を追加した。
@@ -7904,7 +7904,7 @@ public API pin、両 example の rail 非貫通と再現性。
 
 ## 第434次：seeded policy evolution — deterministic neuroevolution
 
-第433次までで neural soft-body は推論・学習済み重み入力・接触環境・触覚
+第433次までで neural surrogate soft-body は推論・学習済み重み入力・接触環境・触覚
 を持ったが、controller を作る手段は手書き policy か外部学習だけだった。
 外部学習に依存すると、小さな gameplay prototype でも浮動小数点 runtime
 と乱数管理が simulation の外へ逃げる。そこで「学習を simulation-time

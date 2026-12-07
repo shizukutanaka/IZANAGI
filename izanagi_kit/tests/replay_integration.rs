@@ -474,7 +474,7 @@ fn edited_traces_stay_verifiable_over_the_scheduler_sim() {
     assert_eq!(trace_edit::diff(&forked, &forked), Ok(None));
 }
 
-/// Closed-loop neural soft bodies replay through the same harness: sensing,
+/// Closed-loop neural surrogate soft bodies replay through the same harness: sensing,
 /// fixed-point inference, actuation, Verlet integration and relaxation are all
 /// part of the hashed state transition rather than an unverified side channel.
 #[test]
@@ -536,6 +536,6 @@ fn neural_softbody_closed_loop_replays_bit_identically() {
     assert_eq!(
         check_trace(&mut build(), &inputs, &a, soft_step),
         Ok(()),
-        "closed-loop neural soft-body replay diverged"
+        "closed-loop neural surrogate soft-body replay diverged"
     );
 }
