@@ -560,6 +560,42 @@ fn cases() -> Vec<(&'static str, u64)> {
             w.add_body(b);
             hash_state(&w)
         }),
+        ("neural::Layer(sample)", {
+            let layer = izanagi_kit::neural::Layer::new(
+                2,
+                1,
+                &[Fixed::ONE, Fixed::from_ratio(1, 2)],
+                &[Fixed::from_ratio(1, 4)],
+                izanagi_kit::neural::Activation::Tanh,
+            )
+            .expect("golden layer shape is valid");
+            hash_state(&layer)
+        }),
+        ("neural::Network(sample)", {
+            let layer = izanagi_kit::neural::Layer::new(
+                2,
+                1,
+                &[Fixed::ONE, Fixed::from_ratio(1, 2)],
+                &[Fixed::from_ratio(1, 4)],
+                izanagi_kit::neural::Activation::Tanh,
+            )
+            .expect("golden layer shape is valid");
+            let network = izanagi_kit::neural::Network::new(2, vec![layer])
+                .expect("golden network shape is valid");
+            hash_state(&network)
+        }),
+        ("softbody::Muscle(actuated)", {
+            let mut muscle = izanagi_kit::softbody::Muscle::new(0, 1, Fixed::from_int(4))
+                .with_response(Fixed::ONE, Fixed::from_ratio(1, 4));
+            muscle.actuation = Fixed::from_ratio(1, 2);
+            hash_state(&muscle)
+        }),
+        ("softbody::SoftBody(grid,pinned,actuated)", {
+            let mut body = izanagi_kit::softbody::SoftBody::grid(2, 2, Fixed::from_int(2));
+            body.pin(0);
+            body.muscles_mut()[0].actuation = Fixed::from_ratio(1, 2);
+            hash_state(&body)
+        }),
     ]
 }
 
@@ -671,10 +707,17 @@ const EXPECTED: &[(&str, u64)] = &[
     ("TwoPhaseSet<u32>{1,4}-{4}", 0x2db8c5a26b323c37),
     ("Kalman(x=3,P=2)", 0x85579065160639ac),
     ("Pid(kp=1,post-update)", 0x6b38307dcd9d8078),
-    ("Spring(x=1,\u{03c9}=2)", 0x7e98ad8506bab7cf),
+    ("Spring(x=1,ω=2)", 0x7e98ad8506bab7cf),
     ("rigid::Body(sample)", 0x1a554329d1a3ef71),
     ("rigid::Solid(-1,-2,3,5)", 0xd92661161270af0e),
     ("rigid::World(1body,1solid)", 0xde43911ce2d5a877),
+    ("neural::Layer(sample)", 0xa9a896e0241d070c),
+    ("neural::Network(sample)", 0x322dc22d008511b5),
+    ("softbody::Muscle(actuated)", 0x77988a2860a2d2e9),
+    (
+        "softbody::SoftBody(grid,pinned,actuated)",
+        0xb436f148a5494fde,
+    ),
 ];
 
 #[test]

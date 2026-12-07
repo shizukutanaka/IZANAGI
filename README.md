@@ -85,6 +85,7 @@ cargo run -p izanagi --example hello       # 3-line hello world
 cargo run -p izanagi --example pong        # complete Pong, ~100 lines
 cargo run -p izanagi --example pong -- --terminal   # play it in your terminal
 cargo run -p izanagi --example particles   # 500 particles/sec, gravity, fade
+cargo run -p izanagi --example neural_softbody # neural-actuated soft-body lattice
 cargo run -p izanagi --example platformer  # gravity + jumping + swept-AABB
 cargo run -p izanagi --example roguelike   # BSP map, combat, screen-shake
 cargo run -p izanagi --example world       # tilemap + camera + sprite-anim
@@ -94,7 +95,7 @@ cargo run -p izanagi --example kit_bridge  # izanagi_kit sim rendered through En
 The terminal backend renders 24-bit colored half-blocks (`▀`) with ANSI escape
 sequences. No window system required.
 
-### Modules (25 total)
+### Modules (26 total)
 
 | Module | Purpose |
 | --- | --- |
@@ -116,6 +117,7 @@ sequences. No window system required.
 | `math` | `Vec2`, `Vec3`, `Mat3`, `Rect` with operator overloads |
 | `collide` | AABB, swept AABB, ray, circle |
 | `physics` | `Body`, `Physics` — gravity, rigid-body-lite AABB response |
+| `softbody` | `SoftBody`, `Muscle`, fixed-width neural actuation for mass-spring bodies |
 | `ease` | linear, quad, cubic, back, elastic, bounce, smoothstep |
 | `rng` | xorshift64, deterministic |
 | `save` | versioned binary save format |
@@ -125,7 +127,7 @@ sequences. No window system required.
 
 ### Quality
 
-- **200+ tests** (unit + integration + property-based + benchmark + doctest)
+- **250+ tests** (unit + integration + property-based + benchmark + doctest)
 - **0 clippy warnings**, **0 dependencies**, **`cargo fmt --check` passes**
 - **MSRV: Rust 1.65** (the sibling `izanagi_kit` crate needs 1.75)
 

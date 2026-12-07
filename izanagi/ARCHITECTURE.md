@@ -129,6 +129,7 @@ src/
 ├── math.rs       # Vec2/Vec3/Mat3/Rect, ops
 ├── collide.rs    # aabb_vs_aabb, swept_aabb, ray
 ├── physics.rs    # Body, Physics, gravity + AABB response
+├── softbody.rs   # SoftBody, Muscle, neural-actuated mass-spring physics
 ├── ease.rs       # linear/quad/cubic/back/elastic/bounce
 ├── tween.rs      # Tween, Timer
 ├── rng.rs        # Rng, xorshift64
@@ -142,7 +143,7 @@ src/
 
 Zero runtime dependencies, enforced by
 `izanagi_kit/tests/global_invariants_hold.rs`. The map above is enforced by
-`tests/architecture_md_is_current.rs` — it once listed 16 of the 25 files,
+`tests/architecture_md_is_current.rs` — it once listed 16 of the 26 files,
 so it is checked rather than trusted. Line and test counts are deliberately
 not stated here. The figures this file used to carry were wrong by factors of
 3.5 and 2.5 by the time anyone checked them, and `cargo test` reports the real

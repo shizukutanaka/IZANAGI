@@ -43,7 +43,7 @@
 //! `sim::Simulation` and `world_hash::DetHash` provide.
 //!
 //! **Everything else carries floats** — `render`, `math`, `ease`,
-//! `tween`, `collide`, `physics`, `camera`, `time`, `input`, `audio`
+//! `tween`, `collide`, `physics`, `softbody`, `camera`, `time`, `input`, `audio`
 //! and the rest — and belongs to presentation, not simulation. Read from simulation
 //! state to drive them; never let a value flow back.
 //!
@@ -98,6 +98,7 @@ pub mod debug;
 pub mod event;
 pub mod gamepad;
 pub mod log;
+pub mod softbody;
 pub mod sprite;
 pub mod tilemap;
 
@@ -111,6 +112,7 @@ pub use physics::{Body, Physics};
 pub use render::{Color, Draw, Render};
 pub use rng::Rng;
 pub use scene::{Node, Scene};
+pub use softbody::SoftBody;
 pub use time::Time;
 
 /// The engine README's code blocks, compiled and run as doctests.

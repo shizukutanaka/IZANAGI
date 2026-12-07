@@ -1,0 +1,643 @@
+//! Neural-actuated soft-body physics in deterministic Q16.16.
+//!
+//! [`crate::verlet`] models rigid distance links. A soft body needs links that
+//! change length: muscles contract and relax under a controller. This module
+//! keeps the same Jakobsen Verlet/relaxation core, gives every link a
+//! stiffness and an actuated rest length, and connects it to [`crate::neural`]
+//! as a closed-loop controller.
+//!
+//! The sensor layout is fixed and part of the replay contract:
+//!
+//! 1. centroid `(x, y)`,
+//! 2. mean implicit velocity `(vx, vy)` for one tick,
+//! 3. one strain per muscle in insertion order, `(len − rest) / rest`.
+//!
+//! [`SoftBody::actuate`] therefore expects a network with `4 + muscle_count`
+//! inputs and exactly `muscle_count` outputs. Each output is clamped to
+//! `[-1, 1]`; positive values contract the muscle and negative values relax
+//! it. Actuation itself changes no positions — it only changes the target rest
+//! length used by the next [`SoftBody::step`]. That separation keeps sensing,
+//! control and integration inspectable and hashable.
+//!
+//! Everything is integer math over [`Fixed`]: muscle order is insertion order,
+//! relaxation order is fixed, and [`SoftBody`] implements [`DetHash`], so a
+//! closed-loop body can participate in the same replay traces as the rest of
+//! the kit.
+//!
+//! ```
+//! use izanagi_kit::fixed::Fixed;
+//! use izanagi_kit::neural::{Activation, Layer, Network};
+//! use izanagi_kit::softbody::SoftBody;
+//! use izanagi_kit::vec::Vec2;
+//!
+//! let mut body = SoftBody::new(&[
+//!     Vec2::new(Fixed::ZERO, Fixed::ZERO),
+//!     Vec2::new(Fixed::from_int(4), Fixed::ZERO),
+//! ]);
+//! body.add_muscle(0, 1, Fixed::from_int(4));
+//!
+//! // Constant positive contraction: weights zero, bias one, tanh output.
+//! let layer = Layer::new(
+//!     5,
+//!     1,
+//!     &[Fixed::ZERO; 5],
+//!     &[Fixed::ONE],
+//!     Activation::Tanh,
+//! )
+//! .expect("valid layer");
+//! let net = Network::new(5, vec![layer]).expect("valid network");
+//! assert!(body.step_with_policy(&net, Vec2::ZERO, Fixed::from_ratio(9, 10), 4));
+//! ```
+
+use crate::fixed::Fixed;
+use crate::neural::Network;
+use crate::vec::Vec2;
+use crate::world_hash::{DetHash, Fnv1a};
+
+/// One actuated distance constraint between two particles.
+///
+/// `rest` is the passive rest length. `actuation` is clamped to `[-1, 1]`
+/// where it is applied; positive actuation contracts the muscle and negative
+/// actuation relaxes it. `actuation_scale` is the maximum fractional change:
+/// with scale `1/4`, output `1` targets `3/4 · rest` and output `-1` targets
+/// `5/4 · rest`. `stiffness` scales every positional correction and is
+/// normally in `[0, 1]`, where `1` is a rigid PBD link and smaller values are
+/// softer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Muscle {
+    /// First particle index.
+    pub a: usize,
+    /// Second particle index.
+    pub b: usize,
+    /// Passive rest length.
+    pub rest: Fixed,
+    /// Positional-correction scale, normally `[0, 1]`.
+    pub stiffness: Fixed,
+    /// Controller output in `[-1, 1]`; positive contracts.
+    pub actuation: Fixed,
+    /// Maximum fractional rest-length change at full actuation.
+    pub actuation_scale: Fixed,
+}
+
+impl Muscle {
+    /// A muscle with unit stiffness and up to one-quarter rest-length travel.
+    pub fn new(a: usize, b: usize, rest: Fixed) -> Muscle {
+        Muscle {
+            a,
+            b,
+            rest,
+            stiffness: Fixed::ONE,
+            actuation: Fixed::ZERO,
+            actuation_scale: Fixed::from_ratio(1, 4),
+        }
+    }
+
+    /// Set stiffness and actuation travel fluently.
+    pub fn with_response(mut self, stiffness: Fixed, actuation_scale: Fixed) -> Muscle {
+        self.stiffness = stiffness;
+        self.actuation_scale = actuation_scale;
+        self
+    }
+
+    /// Endpoints as `(a, b)`.
+    pub fn endpoints(&self) -> (usize, usize) {
+        (self.a, self.b)
+    }
+
+    /// Rest length after the current actuation. Positive actuation contracts,
+    /// negative actuation relaxes; the result never falls below zero.
+    pub fn actuated_rest(&self) -> Fixed {
+        let amount = self
+            .actuation
+            .clamp(Fixed::from_int(-1), Fixed::ONE)
+            .mul(self.actuation_scale);
+        self.rest.mul(Fixed::ONE - amount).max(Fixed::ZERO)
+    }
+
+    /// Current fractional actuation after clamping.
+    pub fn clamped_actuation(&self) -> Fixed {
+        self.actuation.clamp(Fixed::from_int(-1), Fixed::ONE)
+    }
+}
+
+impl DetHash for Muscle {
+    fn det_hash(&self, h: &mut Fnv1a) {
+        h.write_u64(self.a as u64);
+        h.write_u64(self.b as u64);
+        self.rest.det_hash(h);
+        self.stiffness.det_hash(h);
+        self.actuation.det_hash(h);
+        self.actuation_scale.det_hash(h);
+    }
+}
+
+/// A closed-loop deformable body: particles with implicit Verlet velocity,
+/// pin flags, and ordered muscles.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SoftBody {
+    pos: Vec<Vec2>,
+    prev: Vec<Vec2>,
+    pinned: Vec<bool>,
+    muscles: Vec<Muscle>,
+}
+
+impl SoftBody {
+    /// Particles at rest (`previous == current`) and no muscles.
+    pub fn new(points: &[Vec2]) -> SoftBody {
+        SoftBody {
+            pos: points.to_vec(),
+            prev: points.to_vec(),
+            pinned: vec![false; points.len()],
+            muscles: Vec::new(),
+        }
+    }
+
+    /// A rectangular grid with structural and shear muscles.
+    ///
+    /// Columns increase x and rows increase y. Structural links connect right
+    /// and downward neighbours; both diagonals of every cell are linked so the
+    /// grid resists shear instead of collapsing into a rope lattice. Empty
+    /// dimensions produce an empty body.
+    pub fn grid(cols: usize, rows: usize, spacing: Fixed) -> SoftBody {
+        let mut points = Vec::with_capacity(cols.saturating_mul(rows));
+        for y in 0..rows {
+            for x in 0..cols {
+                points.push(Vec2::new(grid_coord(x, spacing), grid_coord(y, spacing)));
+            }
+        }
+        let mut body = SoftBody::new(&points);
+        let rest = |a: usize, b: usize| (points[b] - points[a]).len();
+        for y in 0..rows {
+            for x in 0..cols {
+                let here = y * cols + x;
+                if x + 1 < cols {
+                    body.add_muscle(here, here + 1, rest(here, here + 1));
+                }
+                if y + 1 < rows {
+                    body.add_muscle(here, here + cols, rest(here, here + cols));
+                }
+                if x + 1 < cols && y + 1 < rows {
+                    body.add_muscle(here, here + cols + 1, rest(here, here + cols + 1));
+                    body.add_muscle(here + 1, here + cols, rest(here + 1, here + cols));
+                }
+            }
+        }
+        body
+    }
+
+    /// Number of particles.
+    pub fn particle_count(&self) -> usize {
+        self.pos.len()
+    }
+
+    /// Number of muscles.
+    pub fn muscle_count(&self) -> usize {
+        self.muscles.len()
+    }
+
+    /// True when the body has no particles.
+    pub fn is_empty(&self) -> bool {
+        self.pos.is_empty()
+    }
+
+    /// Current particle positions in insertion order.
+    pub fn positions(&self) -> &[Vec2] {
+        &self.pos
+    }
+
+    /// Muscles in insertion order. Their order is part of the deterministic
+    /// relaxation trace.
+    pub fn muscles(&self) -> &[Muscle] {
+        &self.muscles
+    }
+
+    /// Mutable muscle access for gameplay parameters. Endpoints should not be
+    /// rewritten to out-of-range particles; invalid muscles are skipped by the
+    /// solver rather than allowed to panic.
+    pub fn muscles_mut(&mut self) -> &mut [Muscle] {
+        &mut self.muscles
+    }
+
+    /// Implicit one-tick velocity (`pos − prev`) of a particle.
+    pub fn velocity(&self, index: usize) -> Option<Vec2> {
+        if index >= self.pos.len() {
+            return None;
+        }
+        Some(self.pos[index] - self.prev[index])
+    }
+
+    /// Centroid of all particles, or zero for an empty body.
+    pub fn center(&self) -> Vec2 {
+        mean_vec(&self.pos)
+    }
+
+    /// Mean implicit one-tick velocity over all particles, or zero when empty.
+    pub fn mean_velocity(&self) -> Vec2 {
+        let mut velocities = Vec::with_capacity(self.pos.len());
+        for i in 0..self.pos.len() {
+            velocities.push(self.pos[i] - self.prev[i]);
+        }
+        mean_vec(&velocities)
+    }
+
+    /// Add a muscle between two distinct in-range particles. Returns `false`
+    /// without changing the body when the endpoints are invalid or the rest
+    /// length is negative.
+    pub fn add_muscle(&mut self, a: usize, b: usize, rest: Fixed) -> bool {
+        if a == b || a >= self.pos.len() || b >= self.pos.len() || rest < Fixed::ZERO {
+            return false;
+        }
+        self.muscles.push(Muscle::new(a, b, rest));
+        true
+    }
+
+    /// Add a fully specified muscle. Returns `false` for invalid endpoints or
+    /// a negative rest length.
+    pub fn add_muscle_config(&mut self, muscle: Muscle) -> bool {
+        if muscle.a == muscle.b
+            || muscle.a >= self.pos.len()
+            || muscle.b >= self.pos.len()
+            || muscle.rest < Fixed::ZERO
+        {
+            return false;
+        }
+        self.muscles.push(muscle);
+        true
+    }
+
+    /// Pin a particle in place. Out-of-range indices are ignored.
+    pub fn pin(&mut self, index: usize) {
+        if index < self.pinned.len() {
+            self.pinned[index] = true;
+        }
+    }
+
+    /// Release a pinned particle. Out-of-range indices are ignored.
+    pub fn unpin(&mut self, index: usize) {
+        if index < self.pinned.len() {
+            self.pinned[index] = false;
+        }
+    }
+
+    /// Whether a particle is pinned.
+    pub fn is_pinned(&self, index: usize) -> bool {
+        index < self.pinned.len() && self.pinned[index]
+    }
+
+    /// Teleport a particle and clear its implicit velocity.
+    pub fn set_position(&mut self, index: usize, position: Vec2) {
+        if index < self.pos.len() {
+            self.pos[index] = position;
+            self.prev[index] = position;
+        }
+    }
+
+    /// Fixed-width sensor vector consumed by a neural policy: centroid x/y,
+    /// mean velocity x/y, then one passive strain per muscle.
+    pub fn sense(&self) -> Vec<Fixed> {
+        let center = self.center();
+        let velocity = self.mean_velocity();
+        let mut out = vec![center.x, center.y, velocity.x, velocity.y];
+        for muscle in &self.muscles {
+            out.push(self.strain(muscle));
+        }
+        out
+    }
+
+    /// Evaluate a neural controller and write its outputs into muscle
+    /// actuation. Returns `false` and changes nothing when the network shape
+    /// is not `(4 + muscle_count) inputs → muscle_count outputs`.
+    pub fn actuate(&mut self, network: &Network) -> bool {
+        if network.input_width() != 4 + self.muscles.len()
+            || network.output_width() != self.muscles.len()
+        {
+            return false;
+        }
+        let Some(outputs) = network.eval(&self.sense()) else {
+            return false;
+        };
+        if outputs.len() != self.muscles.len() {
+            return false;
+        }
+        for (muscle, &output) in self.muscles.iter_mut().zip(outputs.iter()) {
+            muscle.actuation = output.clamp(Fixed::from_int(-1), Fixed::ONE);
+        }
+        true
+    }
+
+    /// Actuate from a network and then advance one tick. The boolean reports
+    /// whether the network shape was accepted; integration still runs either
+    /// way, so a game can keep a broken controller visible as passive physics.
+    pub fn step_with_policy(
+        &mut self,
+        network: &Network,
+        accel: Vec2,
+        damping: Fixed,
+        iterations: usize,
+    ) -> bool {
+        let accepted = self.actuate(network);
+        self.step(accel, damping, iterations);
+        accepted
+    }
+
+    /// Advance one fixed tick: Verlet integration followed by `iterations`
+    /// muscle-relaxation sweeps in insertion order.
+    ///
+    /// `accel` is acceleration for one tick (the same convention as
+    /// [`crate::verlet`]); `damping` scales implicit velocity, with
+    /// `Fixed::ONE` undamped and lower values dissipating energy.
+    pub fn step(&mut self, accel: Vec2, damping: Fixed, iterations: usize) {
+        for i in 0..self.pos.len() {
+            if self.pinned[i] {
+                self.prev[i] = self.pos[i];
+                continue;
+            }
+            let velocity = (self.pos[i] - self.prev[i]).scale(damping);
+            let next = self.pos[i] + velocity + accel;
+            self.prev[i] = self.pos[i];
+            self.pos[i] = next;
+        }
+        for _ in 0..iterations {
+            self.relax_muscles();
+        }
+    }
+
+    /// Passive strain `(len − rest) / rest` for one muscle, or zero when the
+    /// muscle is invalid or has zero rest length.
+    pub fn strain(&self, muscle: &Muscle) -> Fixed {
+        if muscle.a >= self.pos.len() || muscle.b >= self.pos.len() || muscle.rest == Fixed::ZERO {
+            return Fixed::ZERO;
+        }
+        let len = (self.pos[muscle.b] - self.pos[muscle.a]).len();
+        (len - muscle.rest).div(muscle.rest)
+    }
+
+    fn relax_muscles(&mut self) {
+        for index in 0..self.muscles.len() {
+            let muscle = self.muscles[index];
+            if muscle.a >= self.pos.len() || muscle.b >= self.pos.len() {
+                continue;
+            }
+            let ia = muscle.a;
+            let ib = muscle.b;
+            let delta = self.pos[ib] - self.pos[ia];
+            let len = delta.len();
+            if len == Fixed::ZERO {
+                continue;
+            }
+            let err = len - muscle.actuated_rest();
+            if err == Fixed::ZERO || muscle.stiffness == Fixed::ZERO {
+                continue;
+            }
+            let correction = delta
+                .scale(err.div(len))
+                .scale(muscle.stiffness)
+                .scale(Fixed::from_ratio(1, 2));
+            match (self.pinned[ia], self.pinned[ib]) {
+                (true, true) => {}
+                (true, false) => self.pos[ib] = self.pos[ib] - correction.scale(Fixed::from_int(2)),
+                (false, true) => self.pos[ia] = self.pos[ia] + correction.scale(Fixed::from_int(2)),
+                (false, false) => {
+                    self.pos[ia] = self.pos[ia] + correction;
+                    self.pos[ib] = self.pos[ib] - correction;
+                }
+            }
+        }
+    }
+}
+
+impl DetHash for SoftBody {
+    fn det_hash(&self, h: &mut Fnv1a) {
+        h.write_u64(self.pos.len() as u64);
+        for i in 0..self.pos.len() {
+            self.pos[i].det_hash(h);
+            self.prev[i].det_hash(h);
+            h.write_u8(u8::from(self.pinned[i]));
+        }
+        h.write_u64(self.muscles.len() as u64);
+        for muscle in &self.muscles {
+            muscle.det_hash(h);
+        }
+    }
+}
+
+fn grid_coord(index: usize, spacing: Fixed) -> Fixed {
+    let capped = index.min(32767) as i32;
+    spacing.mul(Fixed::from_int(capped))
+}
+
+fn mean_vec(values: &[Vec2]) -> Vec2 {
+    if values.is_empty() {
+        return Vec2::ZERO;
+    }
+    let mut x = 0_i128;
+    let mut y = 0_i128;
+    for &v in values {
+        x += v.x.raw() as i128;
+        y += v.y.raw() as i128;
+    }
+    let count = values.len() as i128;
+    Vec2::new(
+        Fixed::from_raw((x / count) as i32),
+        Fixed::from_raw((y / count) as i32),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::neural::{Activation, Layer};
+    use crate::world_hash::hash_state;
+
+    fn f(num: i32, den: i32) -> Fixed {
+        Fixed::from_ratio(num, den)
+    }
+
+    fn v(x: i32, y: i32) -> Vec2 {
+        Vec2::new(Fixed::from_int(x), Fixed::from_int(y))
+    }
+
+    fn constant_network(inputs: usize, outputs: usize, bias: Fixed) -> Network {
+        let layer = Layer::new(
+            inputs,
+            outputs,
+            &vec![Fixed::ZERO; inputs * outputs],
+            &vec![bias; outputs],
+            Activation::Tanh,
+        )
+        .expect("shape is valid");
+        Network::new(inputs, vec![layer]).expect("chain is valid")
+    }
+
+    #[test]
+    fn muscle_actuation_contracts_and_relaxes() {
+        let mut muscle = Muscle::new(0, 1, Fixed::from_int(4)).with_response(Fixed::ONE, f(1, 4));
+        assert_eq!(muscle.endpoints(), (0, 1));
+        assert_eq!(muscle.actuated_rest(), Fixed::from_int(4));
+        muscle.actuation = Fixed::ONE;
+        assert_eq!(muscle.clamped_actuation(), Fixed::ONE);
+        assert_eq!(muscle.actuated_rest(), Fixed::from_int(3));
+        muscle.actuation = Fixed::from_int(-1);
+        assert_eq!(muscle.actuated_rest(), Fixed::from_int(5));
+        muscle.actuation = Fixed::from_int(8);
+        assert_eq!(muscle.actuated_rest(), Fixed::from_int(3));
+    }
+
+    #[test]
+    fn invalid_muscles_and_empty_body_are_safe() {
+        let mut body = SoftBody::new(&[]);
+        assert!(body.is_empty());
+        assert_eq!(body.center(), Vec2::ZERO);
+        assert_eq!(body.mean_velocity(), Vec2::ZERO);
+        assert_eq!(body.velocity(0), None);
+        assert!(!body.add_muscle(0, 0, Fixed::ONE));
+        assert!(!body.add_muscle_config(Muscle::new(0, 1, Fixed::ONE)));
+        body.pin(0);
+        body.unpin(0);
+        assert!(!body.is_pinned(0));
+        body.set_position(0, Vec2::ZERO);
+        body.step(Vec2::ZERO, Fixed::ONE, 4);
+        assert_eq!(body.sense().len(), 4);
+    }
+
+    #[test]
+    fn grid_has_structural_and_shear_muscles() {
+        let body = SoftBody::grid(3, 2, Fixed::from_int(2));
+        assert_eq!(body.particle_count(), 6);
+        // structural: (3−1)*2 + (2−1)*3 = 7; shear: 2*(3−1)*(2−1) = 4.
+        assert_eq!(body.muscle_count(), 11);
+        assert_eq!(body.positions()[4], v(2, 2));
+        assert!(
+            body.muscles().iter().all(|m| body.strain(m) == Fixed::ZERO),
+            "a generated grid should begin exactly at rest"
+        );
+    }
+
+    #[test]
+    fn damped_muscle_converges_to_actuated_rest() {
+        let mut body = SoftBody::new(&[v(0, 0), v(6, 0)]);
+        assert!(body.add_muscle(0, 1, Fixed::from_int(4)));
+        body.muscles_mut()[0].actuation = Fixed::ONE; // target 3 with default scale 1/4
+        for _ in 0..128 {
+            body.step(Vec2::ZERO, f(9, 10), 8);
+        }
+        let len = (body.positions()[1] - body.positions()[0]).len();
+        assert!((len - Fixed::from_int(3)).abs() < f(1, 8), "len {len:?}");
+    }
+
+    #[test]
+    fn positive_network_output_contracts_the_muscle() {
+        let mut body = SoftBody::new(&[v(0, 0), v(4, 0)]);
+        assert!(body.add_muscle(0, 1, Fixed::from_int(4)));
+        let net = constant_network(5, 1, Fixed::ONE);
+        assert!(body.actuate(&net));
+        let actuation = body.muscles()[0].actuation;
+        assert!(actuation > Fixed::ZERO && actuation < Fixed::ONE);
+        assert!(body.muscles()[0].actuated_rest() < Fixed::from_int(4));
+        assert_eq!(body.sense().len(), 5);
+    }
+
+    #[test]
+    fn wrong_network_shape_is_rejected_without_mutation() {
+        let mut body = SoftBody::new(&[v(0, 0), v(4, 0)]);
+        assert!(body.add_muscle(0, 1, Fixed::from_int(4)));
+        let bad_input = constant_network(4, 1, Fixed::ONE);
+        let bad_output = constant_network(5, 2, Fixed::ONE);
+        assert!(!body.actuate(&bad_input));
+        assert!(!body.actuate(&bad_output));
+        assert_eq!(body.muscles()[0].actuation, Fixed::ZERO);
+    }
+
+    #[test]
+    fn step_with_policy_reports_shape_but_integrates_passively() {
+        let mut body = SoftBody::new(&[v(0, 0)]);
+        let net = constant_network(5, 0, Fixed::ZERO);
+        assert!(!body.step_with_policy(&net, Vec2::new(Fixed::ZERO, Fixed::ONE), Fixed::ONE, 0));
+        assert_eq!(body.positions()[0].y, Fixed::ONE);
+    }
+
+    #[test]
+    fn free_fall_matches_verlet_closed_form() {
+        let mut body = SoftBody::new(&[v(0, 0)]);
+        let accel = Vec2::new(Fixed::ZERO, Fixed::ONE);
+        for t in 1..6 {
+            body.step(accel, Fixed::ONE, 0);
+            assert_eq!(body.positions()[0].y, Fixed::from_int(t * (t + 1) / 2));
+        }
+    }
+
+    #[test]
+    fn pinned_particle_does_not_move() {
+        let mut body = SoftBody::new(&[v(0, 0), v(2, 0)]);
+        assert!(body.add_muscle(0, 1, Fixed::from_int(2)));
+        body.pin(0);
+        assert!(body.is_pinned(0));
+        let accel = Vec2::new(Fixed::ZERO, Fixed::ONE);
+        for _ in 0..8 {
+            body.step(accel, Fixed::ONE, 4);
+        }
+        assert_eq!(body.positions()[0], Vec2::ZERO);
+        body.unpin(0);
+        assert!(!body.is_pinned(0));
+        body.set_position(1, v(2, 0));
+        assert_eq!(body.velocity(1), Some(Vec2::ZERO));
+    }
+
+    #[test]
+    fn center_uses_exact_wide_accumulation() {
+        let body = SoftBody::new(&[
+            Vec2::new(Fixed::MAX, Fixed::ZERO),
+            Vec2::new(Fixed::MAX, Fixed::ZERO),
+            Vec2::new(Fixed::MIN, Fixed::ZERO),
+        ]);
+        assert_eq!(body.center().x.raw(), 715_827_882);
+    }
+
+    #[test]
+    fn sense_reports_centroid_velocity_and_strain() {
+        let mut body = SoftBody::new(&[v(0, 0), v(4, 0)]);
+        assert!(body.add_muscle(0, 1, Fixed::from_int(2)));
+        body.set_position(1, v(6, 0));
+        // set_position clears velocity, so move it manually through one step.
+        body.step(Vec2::new(Fixed::ONE, Fixed::ZERO), Fixed::ONE, 0);
+        let sense = body.sense();
+        assert_eq!(sense.len(), 5);
+        assert_eq!(sense[0], Fixed::from_int(4));
+        assert_eq!(sense[1], Fixed::ZERO);
+        assert_eq!(sense[2], Fixed::ONE);
+        assert_eq!(sense[3], Fixed::ZERO);
+        assert!(sense[4] > Fixed::ONE, "stretched strain {:?}", sense[4]);
+    }
+
+    #[test]
+    fn deterministic_closed_loop_replay_is_bit_equal() {
+        let build = || {
+            let mut body = SoftBody::grid(3, 3, Fixed::from_int(2));
+            body.pin(0);
+            body.pin(2);
+            body
+        };
+        let (mut a, mut b) = (build(), build());
+        let inputs = 4 + a.muscle_count();
+        let outputs = a.muscle_count();
+        let net = constant_network(inputs, outputs, f(1, 2));
+        let gravity = Vec2::new(Fixed::ZERO, f(1, 8));
+        for _ in 0..32 {
+            assert!(a.step_with_policy(&net, gravity, f(9, 10), 4));
+            assert!(b.step_with_policy(&net, gravity, f(9, 10), 4));
+        }
+        assert_eq!(a, b);
+        assert_eq!(hash_state(&a), hash_state(&b));
+    }
+
+    #[test]
+    fn hash_covers_positions_and_actuation() {
+        let mut body = SoftBody::new(&[v(0, 0), v(4, 0)]);
+        assert!(body.add_muscle(0, 1, Fixed::from_int(4)));
+        let baseline = hash_state(&body);
+        body.muscles_mut()[0].actuation = Fixed::ONE;
+        assert_ne!(hash_state(&body), baseline);
+        body.set_position(1, v(5, 0));
+        assert_ne!(hash_state(&body), baseline);
+    }
+}

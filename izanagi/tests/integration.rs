@@ -84,6 +84,28 @@ fn collision_with_swept_aabb() {
 }
 
 #[test]
+fn neural_softbody_actuates_through_the_public_engine_api() {
+    use izanagi::softbody::{Activation, NeuralLayer, NeuralNetwork};
+    use izanagi::SoftBody;
+
+    let mut body = SoftBody::new(&[Vec2::ZERO, Vec2::new(40.0, 0.0)]);
+    assert!(body.add_muscle(0, 1, 40.0));
+    let layer = NeuralLayer::new(5, 1, &[0.0; 5], &[1.0], Activation::Tanh)
+        .expect("integration policy layer shape is valid");
+    let policy = NeuralNetwork::new(5, vec![layer]).expect("integration policy shape is valid");
+
+    let before = body.center();
+    assert!(body.step_with_policy(&policy, 1.0 / 120.0, Vec2::ZERO));
+    assert!(body.muscles()[0].actuation > 0.0);
+    assert!(body.muscles()[0].actuated_rest() < 40.0);
+    assert_eq!(body.center(), before);
+    for _ in 0..30 {
+        assert!(body.step_with_policy(&policy, 1.0 / 120.0, Vec2::ZERO));
+    }
+    assert!(body.center().x != before.x, "the actuated muscle never changed the body");
+}
+
+#[test]
 fn save_roundtrip_via_temp_file() {
     let dir = std::env::temp_dir();
     let path = dir.join("izanagi_integration_save.dat");

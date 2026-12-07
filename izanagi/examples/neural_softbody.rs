@@ -1,0 +1,85 @@
+//! Neural soft-body — a cloth-like muscle lattice driven by a tiny neural
+//! strain-feedback controller.
+//!
+//! Each muscle strain is one network input and that muscle's actuator is the
+//! corresponding output. A stretched muscle contracts; a compressed muscle
+//! relaxes. The example is deterministic per machine because integration uses
+//! a scripted fixed timestep, and it exits headlessly after 180 frames.
+
+use izanagi::softbody::{Activation, NeuralLayer, NeuralNetwork, SoftBody};
+use izanagi::{Color, Engine, Vec2};
+
+fn strain_feedback_policy(muscles: usize) -> NeuralNetwork {
+    let inputs = 4 + muscles;
+    let mut weights = vec![0.0; inputs * muscles];
+    for muscle in 0..muscles {
+        weights[muscle * inputs + 4 + muscle] = 1.0;
+    }
+    let layer = NeuralLayer::new(inputs, muscles, &weights, &vec![0.0; muscles], Activation::Tanh)
+        .expect("demo policy shape is valid");
+    NeuralNetwork::new(inputs, vec![layer]).expect("demo network shape is valid")
+}
+
+fn main() {
+    let mut body = SoftBody::grid(8, 6, 28.0);
+    body.pin(0);
+    body.pin(7);
+    let policy = strain_feedback_policy(body.muscle_count());
+    let gravity = Vec2::new(0.0, 180.0);
+    let initial_center = body.center();
+    let initial_fingerprint = body
+        .positions()
+        .iter()
+        .map(|p| p.x.to_bits() as u64 ^ ((p.y.to_bits() as u64) << 32))
+        .fold(0_u64, |acc, x| acc.wrapping_mul(1099511628211).wrapping_add(x));
+
+    Engine::new()
+        .run(|e| {
+            if e.frame() == 0 {
+                e.render.resize(640, 480);
+                e.render.set_clear(Color::rgb8(7, 8, 18));
+            }
+            let accepted = body.step_with_policy(&policy, 1.0 / 120.0, gravity);
+            assert!(accepted);
+
+            let positions = body.positions();
+            for muscle in body.muscles() {
+                let a = positions[muscle.a];
+                let b = positions[muscle.b];
+                let strain = body.strain(muscle).clamp(-1.0, 1.0);
+                let hot = ((strain.abs() * 180.0) as u8).min(180);
+                let color = if muscle.actuation >= 0.0 {
+                    Color::rgb8(80 + hot / 2, 170, 255 - hot / 3)
+                } else {
+                    Color::rgb8(255 - hot / 3, 120 + hot / 3, 80)
+                };
+                e.render
+                    .line(80.0 + a.x, 50.0 + a.y, 80.0 + b.x, 50.0 + b.y, 2.0, color);
+            }
+            for &p in &positions {
+                e.render
+                    .rect(78.0 + p.x, 48.0 + p.y, 4.0, 4.0, Color::rgb8(230, 240, 255));
+            }
+
+            if e.frame() >= 179 {
+                e.quit();
+            }
+        })
+        .expect("example runs headless");
+
+    let final_center = body.center();
+    let final_fingerprint = body
+        .positions()
+        .iter()
+        .map(|p| p.x.to_bits() as u64 ^ ((p.y.to_bits() as u64) << 32))
+        .fold(0_u64, |acc, x| acc.wrapping_mul(1099511628211).wrapping_add(x));
+    assert_ne!(initial_fingerprint, final_fingerprint, "soft body did not move");
+    assert!(final_center.y > initial_center.y, "gravity did not deform the lattice");
+    println!(
+        "neural soft-body ok: particles={} muscles={} center=({:.2}, {:.2})",
+        body.particle_count(),
+        body.muscle_count(),
+        final_center.x,
+        final_center.y
+    );
+}

@@ -473,3 +473,69 @@ fn edited_traces_stay_verifiable_over_the_scheduler_sim() {
     );
     assert_eq!(trace_edit::diff(&forked, &forked), Ok(None));
 }
+
+/// Closed-loop neural soft bodies replay through the same harness: sensing,
+/// fixed-point inference, actuation, Verlet integration and relaxation are all
+/// part of the hashed state transition rather than an unverified side channel.
+#[test]
+fn neural_softbody_closed_loop_replays_bit_identically() {
+    use izanagi_kit::fixed::Fixed;
+    use izanagi_kit::neural::{Activation, Layer, Network};
+    use izanagi_kit::softbody::SoftBody;
+    use izanagi_kit::vec::Vec2;
+
+    #[derive(Clone)]
+    struct SoftSim {
+        body: SoftBody,
+        policy: Network,
+    }
+
+    impl DetHash for SoftSim {
+        fn det_hash(&self, h: &mut Fnv1a) {
+            self.body.det_hash(h);
+            self.policy.det_hash(h);
+        }
+    }
+
+    fn policy(muscles: usize) -> Network {
+        let inputs = 4 + muscles;
+        let mut weights = vec![Fixed::ZERO; inputs * muscles];
+        for muscle in 0..muscles {
+            weights[muscle * inputs + 4 + muscle] = Fixed::ONE;
+        }
+        let layer = Layer::new(
+            inputs,
+            muscles,
+            &weights,
+            &vec![Fixed::ZERO; muscles],
+            Activation::Tanh,
+        )
+        .expect("integration policy layer shape is valid");
+        Network::new(inputs, vec![layer]).expect("integration policy shape is valid")
+    }
+
+    fn build() -> SoftSim {
+        let mut body = SoftBody::grid(3, 3, Fixed::from_int(2));
+        body.pin(0);
+        body.pin(2);
+        let policy = policy(body.muscle_count());
+        SoftSim { body, policy }
+    }
+
+    fn soft_step(sim: &mut SoftSim, _input: &()) {
+        let gravity = Vec2::new(Fixed::ZERO, Fixed::from_ratio(1, 8));
+        assert!(sim
+            .body
+            .step_with_policy(&sim.policy, gravity, Fixed::from_ratio(9, 10), 4));
+    }
+
+    let inputs = vec![(); 48];
+    let a = record_trace(&mut build(), &inputs, soft_step);
+    let b = record_trace(&mut build(), &inputs, soft_step);
+    assert_eq!(a, b);
+    assert_eq!(
+        check_trace(&mut build(), &inputs, &a, soft_step),
+        Ok(()),
+        "closed-loop neural soft-body replay diverged"
+    );
+}

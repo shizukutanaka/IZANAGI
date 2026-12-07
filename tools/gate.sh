@@ -84,8 +84,7 @@ stage "every example runs, prints, and reproduces"
 # The list is read from the filesystem rather than written here, so a new
 # example is covered the day it is added. Each is run twice and the two outputs
 # must match byte for byte: this crate's entire promise is reproducibility, and
-# its own shop window is the last place that should go unchecked. All 29 pass
-# today, which makes this a guard rather than a discovery.
+# its own shop window is the last place that should go unchecked.
 #
 # What this does *not* check is whether the numbers an example prints are
 # right. `verify_pipeline_demo` asserts its own claims with assert!/panic! (a
