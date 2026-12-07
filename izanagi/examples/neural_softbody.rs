@@ -8,7 +8,10 @@
 //! is deterministic per machine because integration uses a scripted fixed
 //! timestep, and it exits headlessly after 180 frames.
 
-use izanagi::softbody::{Activation, CollisionPlane, NeuralLayer, NeuralNetwork, SoftBody};
+use izanagi::softbody::{
+    Activation, CollisionCircle, CollisionPlane, CollisionShape, NeuralLayer, NeuralNetwork,
+    SoftBody,
+};
 use izanagi::{Color, Engine, Vec2};
 
 fn strain_feedback_policy(muscles: usize) -> NeuralNetwork {
@@ -29,8 +32,11 @@ fn main() {
     let mut body = SoftBody::grid(8, 6, 28.0);
     let policy = strain_feedback_policy(body.muscle_count());
     let gravity = Vec2::new(0.0, 180.0);
-    let floor = CollisionPlane::new(Vec2::new(0.0, 150.0), Vec2::new(0.0, -1.0), 0.35)
+    let floor = CollisionPlane::new(Vec2::new(0.0, 200.0), Vec2::new(0.0, -1.0), 0.35)
         .expect("floor plane is valid");
+    let post =
+        CollisionCircle::new(Vec2::new(98.0, 170.0), 20.0, 0.45).expect("post circle is valid");
+    let shapes = [CollisionShape::from(floor), CollisionShape::from(post)];
     let initial_center = body.center();
     let initial_fingerprint = body
         .positions()
@@ -44,12 +50,8 @@ fn main() {
                 e.render.resize(640, 480);
                 e.render.set_clear(Color::rgb8(7, 8, 18));
             }
-            let accepted = body.step_with_contact_policy_and_colliders(
-                &policy,
-                1.0 / 120.0,
-                gravity,
-                &[floor],
-            );
+            let accepted =
+                body.step_with_contact_policy_and_shapes(&policy, 1.0 / 120.0, gravity, &shapes);
             assert!(accepted);
 
             e.render.line(
@@ -59,6 +61,12 @@ fn main() {
                 50.0 + floor.point().y,
                 3.0,
                 Color::rgb8(70, 80, 110),
+            );
+            e.render.circle(
+                80.0 + post.center().x,
+                50.0 + post.center().y,
+                post.radius(),
+                Color::rgb8(120, 96, 150),
             );
             let positions = body.positions();
             for muscle in body.muscles() {
@@ -98,6 +106,12 @@ fn main() {
             .iter()
             .all(|p| p.y <= floor.point().y + 0.001),
         "lattice fell through the floor"
+    );
+    assert!(
+        body.positions()
+            .iter()
+            .all(|&p| (p - post.center()).len() >= post.radius() - 0.1),
+        "lattice penetrated the rounded post"
     );
     println!(
         "neural soft-body ok: particles={} muscles={} center=({:.2}, {:.2})",

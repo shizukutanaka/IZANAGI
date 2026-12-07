@@ -12,8 +12,9 @@
 //! order. A valid policy has `4 + muscle_count` inputs and `muscle_count`
 //! tanh-like outputs. Positive output contracts a muscle; negative output
 //! relaxes it. Static [`CollisionPlane`] half-spaces provide floors, walls
-//! and slopes with inelastic normal response and tangential friction.
-//! Contact-aware control is opt-in through [`SoftBody::sense_with_contacts`]
+//! and slopes, while [`CollisionCircle`] adds rounded solid obstacles; mixed
+//! environments use [`CollisionShape`]. Contact-aware control is opt-in through
+//! [`SoftBody::sense_with_contacts`]
 //! and [`SoftBody::actuate_with_contacts`], leaving the original sensor width
 //! unchanged.
 //!
@@ -240,6 +241,77 @@ impl CollisionPlane {
     /// Tangential velocity fraction removed on contact, in `[0, 1]`.
     pub fn friction(&self) -> f32 {
         self.friction
+    }
+}
+
+/// A static solid circular collider for soft-body particles.
+///
+/// The circle's outward radial direction is free space. Penetrating particles
+/// are projected radially outward, inward normal velocity is removed, and
+/// tangential velocity is scaled by `1 − friction`. A particle exactly at the
+/// center has no geometrically unique escape direction; the deterministic
+/// fallback is `+x`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CollisionCircle {
+    center: Vec2,
+    radius: f32,
+    friction: f32,
+}
+
+impl CollisionCircle {
+    /// Construct a circle, or return `None` for a non-positive/non-finite
+    /// radius or non-finite center/friction. `friction` is clamped to `[0, 1]`.
+    pub fn new(center: Vec2, radius: f32, friction: f32) -> Option<CollisionCircle> {
+        if radius <= 0.0
+            || !radius.is_finite()
+            || !center.x.is_finite()
+            || !center.y.is_finite()
+            || !friction.is_finite()
+        {
+            return None;
+        }
+        Some(CollisionCircle {
+            center,
+            radius,
+            friction: friction.clamp(0.0, 1.0),
+        })
+    }
+
+    /// Circle center.
+    pub fn center(&self) -> Vec2 {
+        self.center
+    }
+
+    /// Solid radius.
+    pub fn radius(&self) -> f32 {
+        self.radius
+    }
+
+    /// Tangential velocity fraction removed on contact, in `[0, 1]`.
+    pub fn friction(&self) -> f32 {
+        self.friction
+    }
+}
+
+/// A static collision shape in a mixed soft-body environment: either a plane
+/// or a solid circle. Input slice order is the collision resolution order.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CollisionShape {
+    /// Static half-space such as a floor, wall or slope.
+    Plane(CollisionPlane),
+    /// Static solid disk such as a post, rock or rounded obstacle.
+    Circle(CollisionCircle),
+}
+
+impl From<CollisionPlane> for CollisionShape {
+    fn from(plane: CollisionPlane) -> CollisionShape {
+        CollisionShape::Plane(plane)
+    }
+}
+
+impl From<CollisionCircle> for CollisionShape {
+    fn from(circle: CollisionCircle) -> CollisionShape {
+        CollisionShape::Circle(circle)
     }
 }
 
@@ -531,22 +603,17 @@ impl SoftBody {
     /// is the mean of plane normals over all particle-plane touches, or zero
     /// when there is no contact.
     pub fn sense_with_contacts(&self, planes: &[CollisionPlane]) -> Vec<f32> {
-        let center = self.center();
-        let velocity = self.mean_velocity();
         let (contact_fraction, contact_normal) = self.contact_summary(planes);
-        let mut out = vec![
-            center.x,
-            center.y,
-            velocity.x,
-            velocity.y,
-            contact_fraction,
-            contact_normal.x,
-            contact_normal.y,
-        ];
-        for muscle in &self.muscles {
-            out.push(self.strain(muscle));
-        }
-        out
+        self.contact_sensor_vec(contact_fraction, contact_normal)
+    }
+
+    /// Contact-aware sensor vector for mixed collision shapes, using the same
+    /// `(7 + muscle_count)` layout as [`SoftBody::sense_with_contacts`].
+    /// Plane contacts use the plane normal; circle contacts use the outward
+    /// radial normal at the touching particle.
+    pub fn sense_with_shapes(&self, shapes: &[CollisionShape]) -> Vec<f32> {
+        let (contact_fraction, contact_normal) = self.contact_summary_shapes(shapes);
+        self.contact_sensor_vec(contact_fraction, contact_normal)
     }
 
     /// Evaluate a policy and write its outputs into muscle actuation. Returns
@@ -576,6 +643,24 @@ impl SoftBody {
             return false;
         }
         let inputs = self.sense_with_contacts(planes);
+        self.actuate_from_inputs(network, &inputs)
+    }
+
+    /// Evaluate a contact-aware policy against mixed collision shapes and
+    /// write its outputs into muscle actuation. Returns `false` and changes
+    /// nothing unless the network has `(7 + muscle_count) inputs →
+    /// muscle_count outputs`.
+    pub fn actuate_with_shapes(
+        &mut self,
+        network: &NeuralNetwork,
+        shapes: &[CollisionShape],
+    ) -> bool {
+        if network.input_width() != 7 + self.muscles.len()
+            || network.output_width() != self.muscles.len()
+        {
+            return false;
+        }
+        let inputs = self.sense_with_shapes(shapes);
         self.actuate_from_inputs(network, &inputs)
     }
 
@@ -615,6 +700,35 @@ impl SoftBody {
         accepted
     }
 
+    /// Actuate from a contact-aware policy and advance one step against mixed
+    /// collision shapes. Integration always runs; the boolean reports whether
+    /// the `(7 + muscle_count) → muscle_count` shape was accepted.
+    pub fn step_with_contact_policy_and_shapes(
+        &mut self,
+        network: &NeuralNetwork,
+        dt: f32,
+        gravity: Vec2,
+        shapes: &[CollisionShape],
+    ) -> bool {
+        let accepted = self.actuate_with_shapes(network, shapes);
+        self.step_with_shapes(dt, gravity, shapes);
+        accepted
+    }
+
+    /// Actuate from a legacy `(4 + muscle_count)` policy and advance one step
+    /// against mixed collision shapes. Integration always runs.
+    pub fn step_with_policy_and_shapes(
+        &mut self,
+        network: &NeuralNetwork,
+        dt: f32,
+        gravity: Vec2,
+        shapes: &[CollisionShape],
+    ) -> bool {
+        let accepted = self.actuate(network);
+        self.step_with_shapes(dt, gravity, shapes);
+        accepted
+    }
+
     /// Advance by `dt` seconds under `gravity`. Non-positive or non-finite
     /// `dt` is a no-op so paused games can call this unconditionally.
     pub fn step(&mut self, dt: f32, gravity: Vec2) {
@@ -628,6 +742,22 @@ impl SoftBody {
         if dt <= 0.0 || !dt.is_finite() {
             return;
         }
+        self.integrate(dt, gravity);
+        self.resolve_colliders(planes);
+    }
+
+    /// Advance by `dt` seconds under `gravity`, then project particles out of
+    /// every mixed collision shape in slice order. Non-positive or non-finite
+    /// `dt` remains a no-op.
+    pub fn step_with_shapes(&mut self, dt: f32, gravity: Vec2, shapes: &[CollisionShape]) {
+        if dt <= 0.0 || !dt.is_finite() {
+            return;
+        }
+        self.integrate(dt, gravity);
+        self.resolve_shapes(shapes);
+    }
+
+    fn integrate(&mut self, dt: f32, gravity: Vec2) {
         let mut forces = vec![Vec2::ZERO; self.particles.len()];
         for muscle in &self.muscles {
             if muscle.a >= self.particles.len() || muscle.b >= self.particles.len() {
@@ -657,7 +787,24 @@ impl SoftBody {
             particle.vel += acceleration * dt;
             particle.pos += particle.vel * dt;
         }
-        self.resolve_colliders(planes);
+    }
+
+    fn contact_sensor_vec(&self, contact_fraction: f32, contact_normal: Vec2) -> Vec<f32> {
+        let center = self.center();
+        let velocity = self.mean_velocity();
+        let mut out = vec![
+            center.x,
+            center.y,
+            velocity.x,
+            velocity.y,
+            contact_fraction,
+            contact_normal.x,
+            contact_normal.y,
+        ];
+        for muscle in &self.muscles {
+            out.push(self.strain(muscle));
+        }
+        out
     }
 
     fn actuate_from_inputs(&mut self, network: &NeuralNetwork, inputs: &[f32]) -> bool {
@@ -703,26 +850,92 @@ impl SoftBody {
         (fraction, normal)
     }
 
-    fn resolve_colliders(&mut self, planes: &[CollisionPlane]) {
-        for plane in planes {
-            for particle in &mut self.particles {
-                if particle.pinned || particle.inv_mass <= 0.0 {
-                    continue;
+    fn contact_summary_shapes(&self, shapes: &[CollisionShape]) -> (f32, Vec2) {
+        if self.particles.is_empty() {
+            return (0.0, Vec2::ZERO);
+        }
+        let mut contacting_particles = 0_usize;
+        let mut normal_sum = Vec2::ZERO;
+        let mut touches = 0_usize;
+        for particle in &self.particles {
+            let mut particle_touching = false;
+            for shape in shapes {
+                let (signed, normal) = shape_contact(*shape, particle.pos);
+                if signed <= CONTACT_TOLERANCE {
+                    particle_touching = true;
+                    normal_sum += normal;
+                    touches += 1;
                 }
-                let signed = (particle.pos - plane.point).dot(plane.normal);
-                if signed >= 0.0 {
-                    continue;
-                }
-                particle.pos -= plane.normal * signed;
-                let inward_speed = particle.vel.dot(plane.normal);
-                if inward_speed < 0.0 {
-                    particle.vel -= plane.normal * inward_speed;
-                }
-                let normal_velocity = plane.normal * particle.vel.dot(plane.normal);
-                let tangential_velocity = particle.vel - normal_velocity;
-                particle.vel = normal_velocity + tangential_velocity * (1.0 - plane.friction);
+            }
+            if particle_touching {
+                contacting_particles += 1;
             }
         }
+        let fraction = contacting_particles as f32 / self.particles.len() as f32;
+        let normal = if touches == 0 {
+            Vec2::ZERO
+        } else {
+            normal_sum / touches as f32
+        };
+        (fraction, normal)
+    }
+
+    fn resolve_colliders(&mut self, planes: &[CollisionPlane]) {
+        for plane in planes {
+            for i in 0..self.particles.len() {
+                let signed = (self.particles[i].pos - plane.point).dot(plane.normal);
+                self.resolve_contact(i, signed, plane.normal, plane.friction);
+            }
+        }
+    }
+
+    fn resolve_shapes(&mut self, shapes: &[CollisionShape]) {
+        for shape in shapes {
+            for i in 0..self.particles.len() {
+                let (signed, normal) = shape_contact(*shape, self.particles[i].pos);
+                self.resolve_contact(i, signed, normal, shape_friction(*shape));
+            }
+        }
+    }
+
+    fn resolve_contact(&mut self, index: usize, signed: f32, normal: Vec2, friction: f32) {
+        let particle = &mut self.particles[index];
+        if particle.pinned || particle.inv_mass <= 0.0 || signed >= 0.0 {
+            return;
+        }
+        particle.pos -= normal * signed;
+        let inward_speed = particle.vel.dot(normal);
+        if inward_speed < 0.0 {
+            particle.vel -= normal * inward_speed;
+        }
+        let normal_velocity = normal * particle.vel.dot(normal);
+        let tangential_velocity = particle.vel - normal_velocity;
+        particle.vel = normal_velocity + tangential_velocity * (1.0 - friction);
+    }
+}
+
+fn circle_contact(circle: CollisionCircle, pos: Vec2) -> (f32, Vec2) {
+    let delta = pos - circle.center;
+    let signed = delta.len() - circle.radius;
+    let normal = if delta.len_sq() > 1e-12 {
+        delta.normalize()
+    } else {
+        Vec2::X
+    };
+    (signed, normal)
+}
+
+fn shape_contact(shape: CollisionShape, pos: Vec2) -> (f32, Vec2) {
+    match shape {
+        CollisionShape::Plane(plane) => ((pos - plane.point).dot(plane.normal), plane.normal),
+        CollisionShape::Circle(circle) => circle_contact(circle, pos),
+    }
+}
+
+fn shape_friction(shape: CollisionShape) -> f32 {
+    match shape {
+        CollisionShape::Plane(plane) => plane.friction,
+        CollisionShape::Circle(circle) => circle.friction,
     }
 }
 
@@ -1032,6 +1245,140 @@ mod tests {
             ));
         }
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn collision_circle_validates_radius_and_clamps_friction() {
+        let circle = CollisionCircle::new(Vec2::new(5.0, 5.0), 3.0, 8.0).expect("circle");
+        assert_eq!(circle.center(), Vec2::new(5.0, 5.0));
+        assert_eq!(circle.radius(), 3.0);
+        assert_eq!(circle.friction(), 1.0);
+        assert!(CollisionCircle::new(Vec2::ZERO, 0.0, 0.0).is_none());
+        assert!(CollisionCircle::new(Vec2::ZERO, -1.0, 0.0).is_none());
+        assert!(CollisionCircle::new(Vec2::ZERO, f32::NAN, 0.0).is_none());
+        let frictionless = CollisionCircle::new(Vec2::ZERO, 1.0, -2.0).expect("clamps");
+        assert_eq!(frictionless.friction(), 0.0);
+    }
+
+    #[test]
+    fn circle_collision_projects_radially_outward() {
+        let circle = CollisionCircle::new(Vec2::new(5.0, 5.0), 3.0, 0.0).expect("circle");
+        let mut body = SoftBody::new(&[Vec2::new(7.0, 5.0)]);
+        body.step_with_shapes(1.0 / 120.0, Vec2::ZERO, &[CollisionShape::from(circle)]);
+        assert_eq!(body.position(0), Some(Vec2::new(8.0, 5.0)));
+        assert_eq!(body.velocity(0), Some(Vec2::ZERO));
+    }
+
+    #[test]
+    fn circle_center_fallback_projects_positive_x() {
+        let circle = CollisionCircle::new(Vec2::new(5.0, 5.0), 3.0, 0.0).expect("circle");
+        let mut body = SoftBody::new(&[Vec2::new(5.0, 5.0)]);
+        body.step_with_shapes(1.0 / 120.0, Vec2::ZERO, &[CollisionShape::from(circle)]);
+        assert_eq!(body.position(0), Some(Vec2::new(8.0, 5.0)));
+    }
+
+    #[test]
+    fn circle_collision_applies_tangential_friction() {
+        let circle = CollisionCircle::new(Vec2::new(100.0, 100.0), 20.0, 0.5).expect("circle");
+        let mut body = SoftBody::new(&[Vec2::new(100.0, 84.0)]);
+        body.set_velocity(0, Vec2::new(30.0, 0.0));
+        body.step_with_shapes(1e-12, Vec2::ZERO, &[CollisionShape::from(circle)]);
+        let pos = body.position(0).expect("particle exists");
+        assert!((pos - Vec2::new(100.0, 100.0)).len() >= 20.0 - 1e-3);
+        let velocity = body.velocity(0).expect("particle exists");
+        assert!((velocity.x - 15.0).abs() < 1e-3, "vx {}", velocity.x);
+        assert_eq!(velocity.y, 0.0);
+    }
+
+    #[test]
+    fn circle_contact_sensing_uses_radial_normal() {
+        let circle = CollisionCircle::new(Vec2::new(5.0, 5.0), 2.0, 0.0).expect("circle");
+        let body = SoftBody::new(&[Vec2::new(7.0, 5.0), Vec2::new(20.0, 20.0)]);
+        let shapes = [CollisionShape::from(circle)];
+        let sense = body.sense_with_shapes(&shapes);
+        assert_eq!(sense.len(), 7);
+        assert_eq!(sense[4], 0.5);
+        assert_eq!(sense[5], 1.0);
+        assert_eq!(sense[6], 0.0);
+    }
+
+    #[test]
+    fn plane_wrapped_as_shape_matches_plane_step_exactly() {
+        let build = || SoftBody::grid(3, 2, 10.0);
+        let (mut planes_only, mut mixed) = (build(), build());
+        let floor =
+            CollisionPlane::new(Vec2::new(0.0, 28.0), Vec2::new(0.0, -1.0), 0.25).expect("floor");
+        let shapes = [CollisionShape::from(floor)];
+        for _ in 0..16 {
+            planes_only.step_with_colliders(1.0 / 120.0, Vec2::new(0.0, 100.0), &[floor]);
+            mixed.step_with_shapes(1.0 / 120.0, Vec2::new(0.0, 100.0), &shapes);
+        }
+        assert_eq!(planes_only, mixed);
+    }
+
+    #[test]
+    fn pinned_particles_ignore_collision_circles() {
+        let circle = CollisionCircle::new(Vec2::ZERO, 4.0, 0.0).expect("circle");
+        let mut body = SoftBody::new(&[Vec2::ZERO]);
+        body.pin(0);
+        body.step_with_shapes(1.0 / 120.0, Vec2::ZERO, &[CollisionShape::from(circle)]);
+        assert_eq!(body.position(0), Some(Vec2::ZERO));
+    }
+
+    #[test]
+    fn mixed_shape_contact_policy_replay_is_same_machine_exact() {
+        let build = || SoftBody::grid(3, 3, 10.0);
+        let (mut a, mut b) = (build(), build());
+        let inputs = 7 + a.muscle_count();
+        let outputs = a.muscle_count();
+        let policy = constant_network(inputs, outputs, 0.5);
+        let floor =
+            CollisionPlane::new(Vec2::new(0.0, 36.0), Vec2::new(0.0, -1.0), 0.25).expect("floor");
+        let post = CollisionCircle::new(Vec2::new(10.0, 24.0), 5.0, 0.5).expect("circle");
+        let shapes = [CollisionShape::from(floor), CollisionShape::from(post)];
+        for _ in 0..30 {
+            assert!(a.step_with_contact_policy_and_shapes(
+                &policy,
+                1.0 / 120.0,
+                Vec2::new(0.0, 100.0),
+                &shapes
+            ));
+            assert!(b.step_with_contact_policy_and_shapes(
+                &policy,
+                1.0 / 120.0,
+                Vec2::new(0.0, 100.0),
+                &shapes
+            ));
+        }
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn legacy_policy_can_step_against_mixed_shapes() {
+        let mut body = SoftBody::new(&[Vec2::ZERO, Vec2::new(4.0, 0.0)]);
+        assert!(body.add_muscle(0, 1, 4.0));
+        let inputs = 4 + body.muscle_count();
+        let policy = constant_network(inputs, body.muscle_count(), 0.5);
+        let floor =
+            CollisionPlane::new(Vec2::new(0.0, 8.0), Vec2::new(0.0, -1.0), 0.0).expect("floor");
+        let post = CollisionCircle::new(Vec2::new(2.0, 4.0), 1.0, 0.0).expect("circle");
+        let shapes = [CollisionShape::from(floor), CollisionShape::from(post)];
+        assert!(body.step_with_policy_and_shapes(
+            &policy,
+            1.0 / 120.0,
+            Vec2::new(0.0, 10.0),
+            &shapes
+        ));
+        assert!(body.muscles()[0].actuation > 0.0);
+    }
+
+    #[test]
+    fn wrong_shape_policy_shape_is_rejected_without_mutation() {
+        let mut body = SoftBody::new(&[Vec2::ZERO, Vec2::new(4.0, 0.0)]);
+        assert!(body.add_muscle(0, 1, 4.0));
+        assert!(!body.actuate_with_shapes(&constant_network(7, 1, 1.0), &[]));
+        assert!(!body.actuate_with_shapes(&constant_network(8, 2, 1.0), &[]));
+        assert_eq!(body.muscles()[0].actuation, 0.0);
     }
 
     #[test]

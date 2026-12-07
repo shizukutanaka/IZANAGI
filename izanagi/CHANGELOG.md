@@ -23,8 +23,10 @@ changed in this session.
   empty collision lists. Optional contact-aware sensing and actuation
   (`sense_with_contacts`, `actuate_with_contacts`,
   `step_with_contact_policy_and_colliders`) use a `(7 + muscle_count)`-input
-  policy contract while preserving the original sensor layout. Includes
-  `examples/neural_softbody.rs`.
+  policy contract while preserving the original sensor layout.
+  `CollisionCircle` and mixed `CollisionShape` slices extend collision response
+  and contact sensing to solid rounded obstacles while plane-only calls remain
+  unchanged. Includes `examples/neural_softbody.rs`.
 - **`physics` module** — gravity and rigid-body-lite AABB physics
   (`Body`, `Physics`): world and per-body gravity, semi-implicit Euler
   integration, minimum-translation resolution with restitution and
