@@ -19,7 +19,7 @@ src/
   math.rs      — Vec2, Vec3, Mat3, Rect
   collide.rs   — swept_aabb, ray, circle
   physics.rs   — Body, Physics (gravity, AABB response)
-  softbody.rs  — SoftBody, Muscle, CollisionPlane/Circle/Shape, tactile neural soft-body physics
+  softbody.rs  — SoftBody, Muscle, CollisionPlane/Circle/Capsule/Shape, tactile neural soft-body physics
   ease.rs      — easing curves
   rng.rs       — xorshift64 RNG (integer core is replay-safe; f32 helpers are not)
   save.rs      — binary save format
@@ -38,7 +38,7 @@ examples/
   hello.rs     — 3-line smoke test
   pong.rs      — full game, --terminal flag
   particles.rs — 500/s, HSV, fade, --terminal
-  neural_softbody.rs — tactile neural muscle lattice around a rounded post, fixed-step headless demo
+  neural_softbody.rs — tactile neural muscle lattice around a rounded post and capsule rail, fixed-step headless demo
   platformer.rs — gravity + swept-AABB + state machine
   roguelike.rs — BSP dungeon, ECS, state machine, events, --terminal
   world.rs     — scrolling tilemap + camera + sprite animation, --terminal

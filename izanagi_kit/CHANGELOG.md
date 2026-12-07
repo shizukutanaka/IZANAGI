@@ -21,9 +21,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `step_with_contact_policy_and_colliders`) adds contacting-particle fraction
   and mean contact normal as a `(7 + muscle_count)`-input controller contract
   without changing the original `(4 + muscle_count)` sensor layout or adding
-  hidden replay state. `CollisionCircle` and mixed `CollisionShape` slices
-  extend the same positional response and contact sensing to solid rounded
-  obstacles while plane-only calls remain source- and bit-compatible.
+  hidden replay state. `CollisionCircle` and `CollisionCapsule` extend the
+  same positional response and contact sensing to solid disks, finite rods
+  and rounded platforms, while
+  mixed `CollisionShape` slices keep plane-only calls source- and bit-compatible.
   Distributed tactile sensing (`sense_with_muscle_contacts`,
   `actuate_with_muscle_contacts`, `step_with_muscle_contact_policy_and_shapes`)
   is a further opt-in `(7 + 4 × muscle_count)`-input contract: after the same

@@ -28,8 +28,9 @@
 //! length used by the next [`SoftBody::step`]. That separation keeps sensing,
 //! control and integration inspectable and hashable. Static [`CollisionPlane`]
 //! half-spaces project particles out of floors, walls and slopes, while
-//! [`CollisionCircle`] adds rounded solid obstacles. Mixed environments can be
-//! supplied as [`CollisionShape`] slices. Colliders remove inward normal
+//! [`CollisionCircle`] covers solid disks and [`CollisionCapsule`] covers
+//! finite rods and rounded platforms. Mixed environments can be supplied as
+//! [`CollisionShape`] slices. Colliders remove inward normal
 //! velocity and apply deterministic tangential friction; they are inputs to
 //! the step methods rather than hidden world state.
 //!
@@ -70,9 +71,9 @@ use crate::world_hash::{DetHash, Fnv1a};
 
 // Contact sensing uses one Q16.16 quantum of tolerance. Collision projection
 // is exact for axis-aligned planes and within rounding error for normalized
-// slope normals; one quantum is the smallest deterministic tolerance that
-// accounts for that representation error without becoming a gameplay tuning
-// parameter.
+// slope or curved-surface normals; one quantum is the smallest deterministic
+// tolerance that accounts for that representation error without becoming a
+// gameplay tuning parameter.
 const CONTACT_TOLERANCE: Fixed = Fixed::from_raw(1);
 
 /// A static half-plane collider for soft-body particles.
@@ -179,17 +180,81 @@ impl DetHash for CollisionCircle {
     }
 }
 
+/// A static solid capsule collider for soft-body particles.
+///
+/// The capsule is the swept disk of radius `radius` along the segment from
+/// endpoint `a` to endpoint `b`. Its outward direction from the closest point
+/// on that center segment is free space. Penetrating particles are projected
+/// along that direction, inward normal velocity is removed, and tangential
+/// velocity is scaled by `1 − friction`. Coincident endpoints are allowed and
+/// behave like a disk; when the contact direction is geometrically degenerate,
+/// the deterministic fallback is `+x`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CollisionCapsule {
+    a: Vec2,
+    b: Vec2,
+    radius: Fixed,
+    friction: Fixed,
+}
+
+impl CollisionCapsule {
+    /// Construct a capsule, or return `None` for a non-positive radius.
+    /// `friction` is clamped to `[0, 1]`.
+    pub fn new(a: Vec2, b: Vec2, radius: Fixed, friction: Fixed) -> Option<CollisionCapsule> {
+        if radius <= Fixed::ZERO {
+            return None;
+        }
+        Some(CollisionCapsule {
+            a,
+            b,
+            radius,
+            friction: friction.clamp(Fixed::ZERO, Fixed::ONE),
+        })
+    }
+
+    /// First center-segment endpoint.
+    pub fn a(&self) -> Vec2 {
+        self.a
+    }
+
+    /// Second center-segment endpoint.
+    pub fn b(&self) -> Vec2 {
+        self.b
+    }
+
+    /// Swept solid radius around the center segment.
+    pub fn radius(&self) -> Fixed {
+        self.radius
+    }
+
+    /// Tangential velocity fraction removed on contact, in `[0, 1]`.
+    pub fn friction(&self) -> Fixed {
+        self.friction
+    }
+}
+
+impl DetHash for CollisionCapsule {
+    fn det_hash(&self, h: &mut Fnv1a) {
+        self.a.det_hash(h);
+        self.b.det_hash(h);
+        self.radius.det_hash(h);
+        self.friction.det_hash(h);
+    }
+}
+
 /// A static collision shape in a mixed soft-body environment.
 ///
 /// Shape iteration order is the input slice order, so compound environments
 /// remain replay-deterministic. Existing plane-only APIs remain available;
-/// shape APIs accept planes, circles, or a mixture of both.
+/// shape APIs accept planes, circles, capsules, or a mixture of them.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum CollisionShape {
     /// Static half-space such as a floor, wall or slope.
     Plane(CollisionPlane),
     /// Static solid disk such as a post, rock or rounded obstacle.
     Circle(CollisionCircle),
+    /// Static solid swept disk such as a finite rod or rounded platform.
+    Capsule(CollisionCapsule),
 }
 
 impl From<CollisionPlane> for CollisionShape {
@@ -204,6 +269,12 @@ impl From<CollisionCircle> for CollisionShape {
     }
 }
 
+impl From<CollisionCapsule> for CollisionShape {
+    fn from(capsule: CollisionCapsule) -> CollisionShape {
+        CollisionShape::Capsule(capsule)
+    }
+}
+
 impl DetHash for CollisionShape {
     fn det_hash(&self, h: &mut Fnv1a) {
         match self {
@@ -214,6 +285,10 @@ impl DetHash for CollisionShape {
             CollisionShape::Circle(circle) => {
                 h.write_u8(1);
                 circle.det_hash(h);
+            }
+            CollisionShape::Capsule(capsule) => {
+                h.write_u8(2);
+                capsule.det_hash(h);
             }
         }
     }
@@ -486,8 +561,8 @@ impl SoftBody {
 
     /// Contact-aware sensor vector for mixed collision shapes, using the same
     /// `(7 + muscle_count)` layout as [`SoftBody::sense_with_contacts`].
-    /// Plane contacts use the plane normal; circle contacts use the outward
-    /// radial normal at the touching particle.
+    /// Plane contacts use the plane normal; circle and capsule contacts use the
+    /// outward contact normal at the touching particle.
     pub fn sense_with_shapes(&self, shapes: &[CollisionShape]) -> Vec<Fixed> {
         let (contact_fraction, contact_normal) = self.contact_summary_shapes(shapes);
         self.contact_sensor_vec(contact_fraction, contact_normal)
@@ -983,10 +1058,44 @@ fn circle_contact(circle: CollisionCircle, pos: Vec2) -> (Fixed, Vec2) {
     (signed, normal)
 }
 
+fn capsule_contact(capsule: CollisionCapsule, pos: Vec2) -> (Fixed, Vec2) {
+    // Evaluate the closest-point ratio in raw integer units so short segments
+    // do not disappear through Q16.16 `len_sq` rounding.
+    let ax = capsule.a.x.raw() as i128;
+    let ay = capsule.a.y.raw() as i128;
+    let sx = capsule.b.x.raw() as i128 - ax;
+    let sy = capsule.b.y.raw() as i128 - ay;
+    let px = pos.x.raw() as i128 - ax;
+    let py = pos.y.raw() as i128 - ay;
+    let len_sq = sx * sx + sy * sy;
+    let closest = if len_sq == 0 {
+        capsule.a
+    } else {
+        let projection = px * sx + py * sy;
+        if projection <= 0 {
+            capsule.a
+        } else if projection >= len_sq {
+            capsule.b
+        } else {
+            Vec2::new(
+                Fixed::from_raw((ax + sx * projection / len_sq) as i32),
+                Fixed::from_raw((ay + sy * projection / len_sq) as i32),
+            )
+        }
+    };
+    let delta = pos - closest;
+    let signed = delta.len() - capsule.radius;
+    let normal = delta
+        .normalize()
+        .unwrap_or(Vec2::new(Fixed::ONE, Fixed::ZERO));
+    (signed, normal)
+}
+
 fn shape_contact(shape: CollisionShape, pos: Vec2) -> (Fixed, Vec2) {
     match shape {
         CollisionShape::Plane(plane) => ((pos - plane.point).dot(plane.normal), plane.normal),
         CollisionShape::Circle(circle) => circle_contact(circle, pos),
+        CollisionShape::Capsule(capsule) => capsule_contact(capsule, pos),
     }
 }
 
@@ -994,6 +1103,7 @@ fn shape_friction(shape: CollisionShape) -> Fixed {
     match shape {
         CollisionShape::Plane(plane) => plane.friction,
         CollisionShape::Circle(circle) => circle.friction,
+        CollisionShape::Capsule(capsule) => capsule.friction,
     }
 }
 
@@ -1031,6 +1141,10 @@ mod tests {
 
     fn v(x: i32, y: i32) -> Vec2 {
         Vec2::new(Fixed::from_int(x), Fixed::from_int(y))
+    }
+
+    fn rv(x: i32, y: i32) -> Vec2 {
+        Vec2::new(Fixed::from_raw(x), Fixed::from_raw(y))
     }
 
     fn constant_network(inputs: usize, outputs: usize, bias: Fixed) -> Network {
@@ -1396,6 +1510,123 @@ mod tests {
     }
 
     #[test]
+    fn collision_capsule_validates_radius_and_clamps_friction() {
+        let capsule =
+            CollisionCapsule::new(v(1, 2), v(5, 2), Fixed::from_int(2), Fixed::from_int(8))
+                .expect("capsule");
+        assert_eq!(capsule.a(), v(1, 2));
+        assert_eq!(capsule.b(), v(5, 2));
+        assert_eq!(capsule.radius(), Fixed::from_int(2));
+        assert_eq!(capsule.friction(), Fixed::ONE);
+        assert!(CollisionCapsule::new(v(1, 2), v(5, 2), Fixed::ZERO, Fixed::ZERO).is_none());
+        assert!(
+            CollisionCapsule::new(v(1, 2), v(5, 2), Fixed::from_int(-1), Fixed::ZERO).is_none()
+        );
+        let frictionless = CollisionCapsule::new(v(1, 2), v(5, 2), Fixed::ONE, Fixed::from_int(-2))
+            .expect("negative friction clamps");
+        assert_eq!(frictionless.friction(), Fixed::ZERO);
+    }
+
+    #[test]
+    fn capsule_collision_projects_perpendicular_from_segment() {
+        let capsule = CollisionCapsule::new(v(2, 5), v(8, 5), Fixed::from_int(2), Fixed::ZERO)
+            .expect("capsule");
+        let mut body = SoftBody::new(&[v(5, 4)]);
+        body.step_with_shapes(Vec2::ZERO, Fixed::ONE, 0, &[CollisionShape::from(capsule)]);
+        assert_eq!(body.positions()[0], v(5, 3));
+        assert_eq!(body.velocity(0), Some(Vec2::ZERO));
+    }
+
+    #[test]
+    fn capsule_collision_clamps_closest_point_to_endcap() {
+        let capsule = CollisionCapsule::new(v(2, 5), v(8, 5), Fixed::from_int(2), Fixed::ZERO)
+            .expect("capsule");
+        let mut body = SoftBody::new(&[v(9, 5)]);
+        body.step_with_shapes(Vec2::ZERO, Fixed::ONE, 0, &[CollisionShape::from(capsule)]);
+        assert_eq!(body.positions()[0], v(10, 5));
+    }
+
+    #[test]
+    fn capsule_centerline_fallback_projects_positive_x() {
+        let capsule = CollisionCapsule::new(v(2, 5), v(8, 5), Fixed::from_int(2), Fixed::ZERO)
+            .expect("capsule");
+        let mut body = SoftBody::new(&[v(5, 5)]);
+        body.step_with_shapes(Vec2::ZERO, Fixed::ONE, 0, &[CollisionShape::from(capsule)]);
+        assert_eq!(body.positions()[0], v(7, 5));
+    }
+
+    #[test]
+    fn capsule_projection_preserves_short_segments() {
+        let capsule = CollisionCapsule::new(rv(0, 0), rv(3, 0), Fixed::from_int(2), Fixed::ZERO)
+            .expect("capsule");
+        let mut body = SoftBody::new(&[rv(1, -Fixed::ONE.raw())]);
+        body.step_with_shapes(Vec2::ZERO, Fixed::ONE, 0, &[CollisionShape::from(capsule)]);
+        assert_eq!(body.positions()[0], rv(1, -2 * Fixed::ONE.raw()));
+    }
+
+    #[test]
+    fn coincident_capsule_endpoints_behave_like_a_disk() {
+        let capsule = CollisionCapsule::new(v(5, 5), v(5, 5), Fixed::from_int(2), Fixed::ZERO)
+            .expect("capsule");
+        let mut body = SoftBody::new(&[v(6, 5)]);
+        body.step_with_shapes(Vec2::ZERO, Fixed::ONE, 0, &[CollisionShape::from(capsule)]);
+        assert_eq!(body.positions()[0], v(7, 5));
+    }
+
+    #[test]
+    fn capsule_collision_applies_tangential_friction() {
+        let capsule =
+            CollisionCapsule::new(v(0, 5), v(20, 5), Fixed::from_int(2), f(1, 2)).expect("capsule");
+        let mut body = SoftBody::new(&[v(5, 4)]);
+        body.set_position(0, v(5, 4));
+        let pos = body.positions()[0];
+        body.prev[0] = pos - Vec2::new(Fixed::from_int(4), Fixed::ZERO);
+        body.step_with_shapes(Vec2::ZERO, Fixed::ONE, 0, &[CollisionShape::from(capsule)]);
+        let pos = body.positions()[0];
+        assert_eq!(pos.y, Fixed::from_int(3));
+        assert!(pos.x.abs_diff(Fixed::from_int(9)) <= Fixed::from_raw(4));
+        let velocity = body.velocity(0).expect("particle exists");
+        assert_eq!(velocity.x, Fixed::from_int(2));
+        assert!(velocity.y.abs() <= Fixed::from_raw(8));
+    }
+
+    #[test]
+    fn capsule_contact_sensing_uses_segment_outward_normal() {
+        let capsule = CollisionCapsule::new(v(2, 5), v(8, 5), Fixed::from_int(2), Fixed::ZERO)
+            .expect("capsule");
+        let body = SoftBody::new(&[v(5, 4), v(20, 20)]);
+        let shapes = [CollisionShape::from(capsule)];
+        let sense = body.sense_with_shapes(&shapes);
+        assert_eq!(sense.len(), 7);
+        assert_eq!(sense[4], f(1, 2));
+        assert_eq!(sense[5], Fixed::ZERO);
+        assert_eq!(sense[6], Fixed::from_int(-1));
+    }
+
+    #[test]
+    fn capsule_muscle_contact_sensing_uses_endpoint_normal() {
+        let capsule = CollisionCapsule::new(v(2, 5), v(8, 5), Fixed::from_int(2), Fixed::ZERO)
+            .expect("capsule");
+        let mut body = SoftBody::new(&[v(5, 4), v(20, 20)]);
+        assert!(body.add_muscle(0, 1, Fixed::from_int(15)));
+        let shapes = [CollisionShape::from(capsule)];
+        let sense = body.sense_with_muscle_contacts(&shapes);
+        assert_eq!(sense[8], f(1, 2));
+        assert_eq!(sense[9], Fixed::ZERO);
+        assert_eq!(sense[10], Fixed::from_int(-1));
+    }
+
+    #[test]
+    fn pinned_particles_ignore_collision_capsules() {
+        let capsule =
+            CollisionCapsule::new(v(0, 0), v(4, 0), Fixed::ONE, Fixed::ZERO).expect("capsule");
+        let mut body = SoftBody::new(&[Vec2::ZERO]);
+        body.pin(0);
+        body.step_with_shapes(Vec2::ZERO, Fixed::ONE, 2, &[CollisionShape::from(capsule)]);
+        assert_eq!(body.positions()[0], Vec2::ZERO);
+    }
+
+    #[test]
     fn plane_wrapped_as_shape_matches_plane_step_bit_exactly() {
         let build = || SoftBody::grid(3, 2, Fixed::from_int(2));
         let (mut planes_only, mut mixed) = (build(), build());
@@ -1428,7 +1659,12 @@ mod tests {
         let policy = constant_network(inputs, outputs, f(1, 2));
         let floor = CollisionPlane::new(v(0, 8), v(0, -1), f(1, 4)).expect("floor");
         let post = CollisionCircle::new(v(3, 5), Fixed::ONE, f(1, 2)).expect("circle");
-        let shapes = [CollisionShape::from(floor), CollisionShape::from(post)];
+        let rail = CollisionCapsule::new(v(1, 7), v(5, 7), Fixed::ONE, f(1, 3)).expect("capsule");
+        let shapes = [
+            CollisionShape::from(floor),
+            CollisionShape::from(post),
+            CollisionShape::from(rail),
+        ];
         for _ in 0..32 {
             assert!(a.step_with_contact_policy_and_shapes(&policy, v(0, 1), f(9, 10), 4, &shapes));
             assert!(b.step_with_contact_policy_and_shapes(&policy, v(0, 1), f(9, 10), 4, &shapes));
@@ -1521,7 +1757,12 @@ mod tests {
         let policy = constant_network(inputs, outputs, f(1, 2));
         let floor = CollisionPlane::new(v(0, 8), v(0, -1), f(1, 4)).expect("floor");
         let post = CollisionCircle::new(v(3, 5), Fixed::ONE, f(1, 2)).expect("circle");
-        let shapes = [CollisionShape::from(floor), CollisionShape::from(post)];
+        let rail = CollisionCapsule::new(v(1, 7), v(5, 7), Fixed::ONE, f(1, 3)).expect("capsule");
+        let shapes = [
+            CollisionShape::from(floor),
+            CollisionShape::from(post),
+            CollisionShape::from(rail),
+        ];
         for _ in 0..32 {
             assert!(a.step_with_muscle_contact_policy_and_shapes(
                 &policy,

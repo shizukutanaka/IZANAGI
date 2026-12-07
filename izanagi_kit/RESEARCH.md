@@ -7866,3 +7866,37 @@ shape policy shape 拒否の非破壊性、両 example の obstacle 非貫通と
 **検証**: endpoint fraction/normal layout、円の radial normal、接触筋だけを
 actuate する policy、shape 拒否の非破壊性、mixed shape closed-loop の独立
 2実行一致、両 example の obstacle 非貫通と再現性。
+
+
+## 第433次：有限カプセル — deterministic CollisionCapsule
+
+第432次までの混合環境は infinite plane と円だけで、finite rod、丸みのある
+platform、横たわった柱のような有限長の形状を表せなかった。円を複数並べ
+れば近似できるが、形状数と contact normal の不連続性が増え、controller
+の触覚入力も壊れやすい。そこで soft-body collision の次の最小 primitive
+として capsule（center segment を半径で sweep した disk）を追加した。
+
+- `CollisionCapsule` は endpoint `a/b` + positive radius + friction だけを
+  持つ。粒子に最も近い center segment 上の点を、投影パラメータを `[0,1]`
+  に clamp して求め、その点から粒子へ向かう方向を free-space normal にす
+  る。中間部では segment へ垂直、端では endcap の放射方向になる。
+- 応答は plane/circle と同じで、penetration を normal へ射影して除去し、
+  inward normal velocity を消し、tangential velocity を `1−friction` 倍
+  する。coincident endpoints は disk と同じ意味を持ち、接触方向が退化
+  する centerline/center 一致では hidden state を作らず deterministic な
+  `+x` fallback に固定した。
+- `CollisionShape::Capsule` は discriminant `2` で `DetHash` に入る。
+  plane `0` / circle `1` の wire format は変えず、mixed shape の解決順も
+  input slice order のまま。既存の plane-only / circle-only contract と
+  `(4+m)` / `(7+m)` / `(7+4m)` controller layout は不変。
+- kit では closest-point 計算を raw integer の内積比で行い、短い segment
+  が Q16.16 `len_sq` 丸めで消えないようにしつつ replay deterministic を
+  保つ。engine 側も同じ API を f32 で提供し、両 example は lattice を床
+  と丸い柱だけでなく有限 capsule rail に接触させる。render では center
+  segment と端部 disk を描画する。
+
+**検証**: radius/friction validation、中間部への垂直投影、端点 clamp
+による endcap 投影、centerline `+x` fallback、coincident endpoints の disk
+挙動、tangential friction、body-wide/per-muscle contact normal、pinned
+例外、capsule を含む mixed closed-loop の独立2実行一致、`DetHash` golden、
+public API pin、両 example の rail 非貫通と再現性。

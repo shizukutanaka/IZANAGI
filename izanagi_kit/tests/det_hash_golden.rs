@@ -620,6 +620,26 @@ fn cases() -> Vec<(&'static str, u64)> {
             .expect("golden collision circle is valid");
             hash_state(&izanagi_kit::softbody::CollisionShape::from(circle))
         }),
+        ("softbody::CollisionCapsule(sample)", {
+            let capsule = izanagi_kit::softbody::CollisionCapsule::new(
+                Vec2::new(Fixed::ONE, Fixed::from_int(2)),
+                Vec2::new(Fixed::from_int(5), Fixed::from_int(2)),
+                Fixed::from_int(2),
+                Fixed::from_ratio(3, 4),
+            )
+            .expect("golden collision capsule is valid");
+            hash_state(&capsule)
+        }),
+        ("softbody::CollisionShape(capsule)", {
+            let capsule = izanagi_kit::softbody::CollisionCapsule::new(
+                Vec2::new(Fixed::ONE, Fixed::from_int(2)),
+                Vec2::new(Fixed::from_int(5), Fixed::from_int(2)),
+                Fixed::from_int(2),
+                Fixed::from_ratio(3, 4),
+            )
+            .expect("golden collision capsule is valid");
+            hash_state(&izanagi_kit::softbody::CollisionShape::from(capsule))
+        }),
         ("softbody::Muscle(actuated)", {
             let mut muscle = izanagi_kit::softbody::Muscle::new(0, 1, Fixed::from_int(4))
                 .with_response(Fixed::ONE, Fixed::from_ratio(1, 4));
@@ -753,6 +773,8 @@ const EXPECTED: &[(&str, u64)] = &[
     ("softbody::CollisionCircle(sample)", 0xc923b1e5c712e368),
     ("softbody::CollisionShape(plane)", 0xc6bae19cbfc9c041),
     ("softbody::CollisionShape(circle)", 0xa2ce639e8f1517a1),
+    ("softbody::CollisionCapsule(sample)", 0x9ae130b665990873),
+    ("softbody::CollisionShape(capsule)", 0xca54d3380d7f9713),
     ("softbody::Muscle(actuated)", 0x77988a2860a2d2e9),
     (
         "softbody::SoftBody(grid,pinned,actuated)",
