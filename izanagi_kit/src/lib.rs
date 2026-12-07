@@ -133,7 +133,8 @@
 //! - [`recipe`] — item crafting / recipe system (`Recipe<K,O>`, `Ingredient<K>`).
 //! - [`visibility`] — tri-state fog-of-war / exploration memory (`VisibilityMap`, `Visibility`) layered on top of FOV.
 //! - [`neural`] — fixed-point dense feed-forward neural inference with exact
-//!   integer accumulation and saturating activations.
+//!   integer accumulation, saturating activations, SafeTensors quantization,
+//!   and seeded integer-only `(1 + λ)` policy evolution.
 //! - [`softbody`] — Verlet muscle lattice whose neural controller maps fixed
 //!   centroid/velocity/strain sensors to actuated rest lengths, with
 //!   deterministic static planes/circles/capsules and optional body-wide or

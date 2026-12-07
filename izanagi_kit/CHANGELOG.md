@@ -34,8 +34,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the PyTorch `Linear` `[outputs, inputs]` layout load through integer-only
   round-to-nearest-even Q16.16 quantization (`layer_from_safetensors`,
   `network_from_safetensors`, `fixed_from_f32_bits`), so trained policies
-  enter replay without a float runtime. Includes
-  `examples/neural_softbody_demo.rs` and `examples/neural_safetensors_demo.rs`.
+  enter replay without a float runtime. Offline controller search can also
+  stay inside the integer boundary: `mutate_network` applies seeded
+  fixed-point bell-shaped mutations and `evolve_generation` performs
+  deterministic `(1 + λ)` selection with explicit RNG state and stable tie handling.
+  Includes `examples/neural_softbody_demo.rs`,
+  `examples/neural_safetensors_demo.rs`, and
+  `examples/neural_evolution_demo.rs`.
 - **`quat`** — true spherical linear interpolation (`Quat::slerp`, Shoemake 1985): `θ = acos(a·b)` on the new `Fixed::acos`, weights `sin((1−t)θ)/sin θ` and `sin(tθ)/sin θ`; short-arc hemisphere flip, exact endpoints, `t` clamped, and a `sin θ < 1/32` guard that defers to `nlerp` (bit for bit) where `1/sin θ` would amplify rounding. Antipodal inputs are not degenerate (unlike `nlerp` at `t = ½`); `None` only for a zero quaternion. Tested by constant angular velocity on a 170° arc (`angle_to(slerp(t)) ≈ t·θ`, ≥10x tighter than `nlerp`). The module doc's "there is no slerp" note is replaced.
 - **`fixed`** — inverse trigonometry and tangent (`Fixed::atan`/`asin`/`acos`/`tan`): `atan` is `atan2(x, 1)`; `asin`/`acos` reduce to the existing CORDIC `atan2` with the cofactor `√((1−x)(1+x))` (factored to avoid cancellation near `|x| = 1`); out-of-domain inputs clamp, and `±1`/`0` map exactly to `±π/2`, `0`, `π/2`, `π`. `tan` is `sin/cos` from one `sin_cos` and saturates at the poles via `div`. Tested against the forward functions (`sin∘asin`, `cos∘acos`, `tan∘atan`, `asin + acos = π/2`), symmetry and monotonicity. No existing path changes, so the pinned hashes are untouched.
 - **`proof`** — proof-carrying execution, format IZPF (`prove`/`verify_proof`/`verify_proof_against_trace`/`encode_proof`/`decode_proof`/`input_digest`/`execution_commitment`, `ExecutionProof`, `ProofRejection`, `ProofError`, `PROOF_FORMAT_VERSION`): a run carries its seed, initial-state hash, a SHA-256 input digest, sparse checkpoints, the final hash and a SHA-256 commitment over every per-tick hash. Verified by re-execution (mismatch localised to the first missed checkpoint) or cross-checked against an IZTR trace without simulating. IZTR-style framing (magic `IZPF`, version, FNV-1a checksum, LE integers) with a total, allocation-bounded decoder. Not a succinct proof: verifying still re-executes. Purely additive; pinned hashes unchanged.
