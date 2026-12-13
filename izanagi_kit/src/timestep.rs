@@ -29,11 +29,20 @@ pub struct FixedTimestep {
 impl FixedTimestep {
     /// `steps_per_second` is the simulation tick rate (e.g. 60). `max_steps`
     /// caps catch-up work per frame (e.g. 5) to prevent the death spiral.
+    ///
+    /// # Panics
+    /// Panics if `max_steps` is zero or `steps_per_second` is outside
+    /// `1..=1_000_000_000`. Higher rates would round the step down to 0 ns.
     pub fn new(steps_per_second: u32, max_steps: u32) -> Self {
-        assert!(steps_per_second > 0, "steps_per_second must be > 0");
+        const NANOS_PER_SECOND: u64 = 1_000_000_000;
+        let steps_per_second = steps_per_second as u64;
+        assert!(
+            (1..=NANOS_PER_SECOND).contains(&steps_per_second),
+            "steps_per_second must be > 0 and <= {NANOS_PER_SECOND} (at least 1 ns per step)"
+        );
         assert!(max_steps > 0, "max_steps must be > 0");
         Self {
-            step_ns: 1_000_000_000 / steps_per_second as u64,
+            step_ns: NANOS_PER_SECOND / steps_per_second,
             accumulator_ns: 0,
             max_steps,
             total_steps: 0,
@@ -135,6 +144,26 @@ impl FixedTimestep {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[should_panic(expected = "steps_per_second must be > 0")]
+    fn test_new_rejects_zero_rate() {
+        let _ = FixedTimestep::new(0, 1);
+    }
+
+    #[test]
+    fn test_one_nanosecond_step() {
+        let mut ts = FixedTimestep::new(1_000_000_000, 1);
+        assert_eq!(ts.step_ns(), 1);
+        assert_eq!(ts.advance(0), 0);
+        assert_eq!(ts.advance(1), 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "steps_per_second must be > 0 and <= 1000000000")]
+    fn test_new_rejects_subnanosecond_step() {
+        let _ = FixedTimestep::new(1_000_000_001, 1);
+    }
 
     #[test]
     fn test_exact_one_step_per_frame_at_matching_rate() {
