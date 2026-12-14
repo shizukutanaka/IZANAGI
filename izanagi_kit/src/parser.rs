@@ -64,6 +64,13 @@ fn tokenize(raw: &str) -> Vec<Token<'_>> {
     tokens
 }
 
+/// SPEC §9.1: a name is a non-whitespace token of 1..=32 characters
+/// (Unicode scalar values), regardless of its byte length. Every grammar
+/// position that takes a `name` applies this same check.
+fn is_valid_name(name: &str) -> bool {
+    (1..=MAX_NAME_LEN).contains(&name.chars().count())
+}
+
 /// Parses source text into [`Content`] plus structural diagnostics. Never
 /// panics on any input.
 pub fn parse(source: &str) -> (Content, Vec<Diagnostic>) {
@@ -96,7 +103,7 @@ pub fn parse(source: &str) -> (Content, Vec<Diagnostic>) {
 
         match keyword {
             "prefab" => match arg_str(0) {
-                Some(name) if name.len() <= MAX_NAME_LEN => {
+                Some(name) if is_valid_name(name) => {
                     // Optional `extends <base>` clause; anything else after the
                     // name is a malformed header. A failed header opens no
                     // block: leaving the previous one open would let its child
@@ -104,7 +111,7 @@ pub fn parse(source: &str) -> (Content, Vec<Diagnostic>) {
                     let extends = match args.len() {
                         1 => Ok(None),
                         3 if arg_str(1) == Some("extends") => {
-                            match arg_str(2).filter(|b| b.len() <= MAX_NAME_LEN) {
+                            match arg_str(2).filter(|b| is_valid_name(b)) {
                                 Some(base) => Ok(Some(base.to_string())),
                                 None => Err(("prefab base name too long", arg_col(2))),
                             }
@@ -159,7 +166,7 @@ pub fn parse(source: &str) -> (Content, Vec<Diagnostic>) {
                 // Bind both arguments once. The previous form re-derived them
                 // with `unwrap` behind a length guard several lines away, which
                 // was correct but relied on the reader checking the guard.
-                let named = arg_str(0).filter(|n| n.len() <= MAX_NAME_LEN);
+                let named = arg_str(0).filter(|n| is_valid_name(n));
                 match (args.len(), named, arg_str(1)) {
                     (2, Some(name), Some(dim)) => match parse_dim(dim) {
                         Ok((w, h)) => {
@@ -284,7 +291,11 @@ fn single_char(s: &str) -> Option<char> {
 }
 
 fn parse_tile(line: usize, args: &[Token], content: &mut Content, diags: &mut Vec<Diagnostic>) {
-    let (name, _) = args[0];
+    let (name, name_col) = args[0];
+    if !is_valid_name(name) {
+        diags.push(Diagnostic::error_at(line, name_col, "tile name too long"));
+        return;
+    }
     let (glyph, glyph_col) = args[1];
     let (color, color_col) = args[2];
     let g = match single_char(glyph) {
@@ -339,17 +350,29 @@ fn apply_prefab_attr(
             }
             Err(e) => diags.push(Diagnostic::error_at(line, *cc, e)),
         },
-        ("stat", [(k, _), (v, vc)]) => match parse_decimal::<i32>(v, true) {
-            Ok(n) => {
-                p.stats.insert((*k).to_string(), n);
+        ("stat", [(k, kc), (v, vc)]) => {
+            if !is_valid_name(k) {
+                diags.push(Diagnostic::error_at(line, *kc, "stat name too long"));
+            } else {
+                match parse_decimal::<i32>(v, true) {
+                    Ok(n) => {
+                        p.stats.insert((*k).to_string(), n);
+                    }
+                    Err(_) => diags.push(Diagnostic::error_at(
+                        line,
+                        *vc,
+                        format!("stat '{k}' value not an i32: {v:?}"),
+                    )),
+                }
             }
-            Err(_) => diags.push(Diagnostic::error_at(
-                line,
-                *vc,
-                format!("stat '{k}' value not an i32: {v:?}"),
-            )),
-        },
-        ("flag", [(f, _)]) => p.flags.push((*f).to_string()),
+        }
+        ("flag", [(f, fc)]) => {
+            if is_valid_name(f) {
+                p.flags.push((*f).to_string());
+            } else {
+                diags.push(Diagnostic::error_at(line, *fc, "flag name too long"));
+            }
+        }
         _ => diags.push(Diagnostic::error_at(
             line,
             kw_col,
@@ -376,26 +399,36 @@ fn apply_level_attr(
             )),
         },
         "spawn" => match args {
-            [(prefab, _), (x, xc), (y, yc)] => match (
-                parse_decimal::<u32>(x, false),
-                parse_decimal::<u32>(y, false),
-            ) {
-                (Ok(x), Ok(y)) => lv.spawns.push(Spawn {
-                    prefab: (*prefab).to_string(),
-                    x,
-                    y,
-                }),
-                (Err(_), _) => diags.push(Diagnostic::error_at(
-                    line,
-                    *xc,
-                    "spawn x must be a non-negative integer",
-                )),
-                (_, Err(_)) => diags.push(Diagnostic::error_at(
-                    line,
-                    *yc,
-                    "spawn y must be a non-negative integer",
-                )),
-            },
+            [(prefab, pc), (x, xc), (y, yc)] => {
+                if !is_valid_name(prefab) {
+                    diags.push(Diagnostic::error_at(
+                        line,
+                        *pc,
+                        "spawn prefab name too long",
+                    ));
+                } else {
+                    match (
+                        parse_decimal::<u32>(x, false),
+                        parse_decimal::<u32>(y, false),
+                    ) {
+                        (Ok(x), Ok(y)) => lv.spawns.push(Spawn {
+                            prefab: (*prefab).to_string(),
+                            x,
+                            y,
+                        }),
+                        (Err(_), _) => diags.push(Diagnostic::error_at(
+                            line,
+                            *xc,
+                            "spawn x must be a non-negative integer",
+                        )),
+                        (_, Err(_)) => diags.push(Diagnostic::error_at(
+                            line,
+                            *yc,
+                            "spawn y must be a non-negative integer",
+                        )),
+                    }
+                }
+            }
             _ => diags.push(Diagnostic::error_at(
                 line,
                 kw_col,
