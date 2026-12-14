@@ -25,7 +25,7 @@
 use crate::content::{parse_color, Content, Diagnostic, Level, Prefab, Spawn, Tile};
 
 /// Hard limits guard against malicious/huge inputs (DoS / OOM defense).
-const MAX_LINE_LEN: usize = 1024;
+pub(crate) const MAX_LINE_LEN: usize = 1024;
 const MAX_NAME_LEN: usize = 32;
 const MAX_DIM: u32 = 256;
 

@@ -14,6 +14,8 @@
 use izanagi_kit::content::{Color, Content, Diagnostic, Level, Prefab, Spawn, Tile};
 use izanagi_kit::{content_eq, load_level, parse, serialize, validate, SplitMix64};
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 /// Builds a well-formed `Content` from a seed. Names avoid whitespace and stay
 /// within the parser's length limits, so the result is always serializable and
@@ -233,4 +235,98 @@ fn test_malformed_input_never_panics_and_is_deterministic() {
         // the serializer without panicking.
         let _ = serialize(&parsed);
     }
+}
+
+fn gamec_binary() -> PathBuf {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let binary = format!("gamec{}", std::env::consts::EXE_SUFFIX);
+    let workspace_binary = manifest.join("../target/debug").join(&binary);
+    if workspace_binary.is_file() {
+        return workspace_binary;
+    }
+    let packaged_binary = manifest.join("target/debug").join(&binary);
+    assert!(
+        packaged_binary.is_file(),
+        "gamec binary missing at both {workspace_binary:?} and {packaged_binary:?}"
+    );
+    packaged_binary
+}
+
+fn stderr_text(output: &std::process::Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+/// The parser's byte limit counts the whole line, while semantic row width
+/// counts glyphs. A row of 255 four-byte glyphs is therefore valid at exactly
+/// 1024 bytes including its unindented `row ` prefix. Canonical indentation
+/// must not push that line beyond the limit: `--fmt` output has to be input
+/// that `--check` itself accepts.
+#[test]
+fn test_gamec_fmt_output_at_line_limit_passes_check() {
+    let row = "\u{1F004}".repeat(255);
+    let input_text = format!("level big 255x1\nrow {row}\n");
+    assert_eq!(format!("row {row}").len(), 1024);
+
+    let unique = format!("gamec-fmt-roundtrip-{}", std::process::id());
+    let input = std::env::temp_dir().join(format!("{unique}.game"));
+    let formatted = std::env::temp_dir().join(format!("{unique}-formatted.game"));
+    std::fs::write(&input, &input_text).expect("write round-trip input");
+    let gamec = gamec_binary();
+
+    let valid = Command::new(&gamec)
+        .arg(&input)
+        .output()
+        .expect("run gamec validation");
+    assert!(
+        valid.status.success(),
+        "the boundary input must be valid:\n{}",
+        stderr_text(&valid)
+    );
+
+    let fmt = Command::new(&gamec)
+        .arg("--fmt")
+        .arg(&input)
+        .output()
+        .expect("run gamec --fmt");
+    assert!(
+        fmt.status.success(),
+        "gamec --fmt rejected the valid input:\n{}",
+        stderr_text(&fmt)
+    );
+    let formatted_text = String::from_utf8(fmt.stdout).expect("formatted output is UTF-8");
+    assert!(
+        formatted_text.lines().all(|line| line.len() <= 1024),
+        "formatted output crosses the parser's line limit:\n{formatted_text}"
+    );
+    std::fs::write(&formatted, &formatted_text).expect("write formatted output");
+
+    let check = Command::new(&gamec)
+        .arg("--check")
+        .arg(&formatted)
+        .output()
+        .expect("run gamec --check");
+    assert!(
+        check.status.success(),
+        "gamec --check rejected gamec --fmt output:\n{}",
+        stderr_text(&check)
+    );
+
+    let refmt = Command::new(&gamec)
+        .arg("--fmt")
+        .arg(&formatted)
+        .output()
+        .expect("rerun gamec --fmt");
+    assert!(
+        refmt.status.success(),
+        "gamec --fmt rejected its own output:\n{}",
+        stderr_text(&refmt)
+    );
+    assert_eq!(
+        refmt.stdout,
+        formatted_text.as_bytes(),
+        "gamec --fmt is not a fixed point at the parser line limit"
+    );
+
+    std::fs::remove_file(&input).expect("remove round-trip input");
+    std::fs::remove_file(&formatted).expect("remove formatted output");
 }
