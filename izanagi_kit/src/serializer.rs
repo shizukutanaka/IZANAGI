@@ -11,6 +11,7 @@
 //! the same `Content` always serializes to the same bytes.
 
 use crate::content::{Content, Level, Prefab};
+use crate::parser::MAX_LINE_LEN;
 use std::fmt::Write;
 
 /// Serializes a bundle into canonical `.game` text that the parser accepts.
@@ -36,6 +37,14 @@ pub fn serialize(content: &Content) -> String {
     out
 }
 
+fn write_child_line(out: &mut String, body: String) {
+    if body.len() + 2 <= MAX_LINE_LEN {
+        writeln!(out, "  {body}").ok();
+    } else {
+        writeln!(out, "{body}").ok();
+    }
+}
+
 fn write_prefab(out: &mut String, p: &Prefab) {
     match &p.extends {
         Some(base) => writeln!(out, "prefab {} extends {}", p.name, base).ok(),
@@ -46,26 +55,26 @@ fn write_prefab(out: &mut String, p: &Prefab) {
     // different declared flags. Standalone prefabs always write both lines,
     // which is what keeps the canonical form byte-identical to before.
     if p.extends.is_none() || p.glyph_declared {
-        writeln!(out, "  glyph {}", p.glyph).ok();
+        write_child_line(out, format!("glyph {}", p.glyph));
     }
     if p.extends.is_none() || p.color_declared {
-        writeln!(out, "  color {}", p.color.to_hex()).ok();
+        write_child_line(out, format!("color {}", p.color.to_hex()));
     }
     for (key, value) in &p.stats {
-        writeln!(out, "  stat {key} {value}").ok();
+        write_child_line(out, format!("stat {key} {value}"));
     }
     for flag in &p.flags {
-        writeln!(out, "  flag {flag}").ok();
+        write_child_line(out, format!("flag {flag}"));
     }
 }
 
 fn write_level(out: &mut String, lv: &Level) {
     writeln!(out, "level {} {}x{}", lv.name, lv.width, lv.height).ok();
     for row in &lv.rows {
-        writeln!(out, "  row {row}").ok();
+        write_child_line(out, format!("row {row}"));
     }
     for s in &lv.spawns {
-        writeln!(out, "  spawn {} {} {}", s.prefab, s.x, s.y).ok();
+        write_child_line(out, format!("spawn {} {} {}", s.prefab, s.x, s.y));
     }
 }
 
