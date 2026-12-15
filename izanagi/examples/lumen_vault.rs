@@ -15,11 +15,11 @@ const STEP: u64 = 8;
 const REPLAY: &str = "wwwwdwwdwwawwwwdwddwww";
 const MAP: [[u8; 9]; 7] = [
     *b"#########",
-    *b"#...#..E#",
+    *b"#..+#..E#",
     *b"#.#.#.#.#",
-    *b"#*#.....#",
-    *b"#.###.#*#",
-    *b"#.....#.#",
+    *b"#*#..+..#",
+    *b"#+###.#*#",
+    *b"#.+..+#+#",
     *b"#########",
 ];
 const DIRECTIONS: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
@@ -151,10 +151,32 @@ fn tile(mut paint: impl FnMut(usize, usize) -> [u8; 3]) -> Result<Texture3d> {
     Texture3d::new(16, 16, pixels)
 }
 
+// Keep the transparent margin around each sprite. A single palette is
+// expanded at startup, so each frame only needs the world-space pose.
+fn sprite<const W: usize>(rows: &[&[u8; W]]) -> Result<Texture3d> {
+    let pixels = rows
+        .iter()
+        .flat_map(|row| row.iter())
+        .map(|byte| match byte {
+            b'#' => [51, 22, 66, 255],
+            b'o' => [242, 92, 43, 255],
+            b'y' => [255, 193, 40, 255],
+            b'w' => [255, 252, 175, 255],
+            b'g' => [34, 135, 130, 255],
+            b'm' => [78, 255, 203, 255],
+            _ => [0; 4],
+        })
+        .collect();
+    Texture3d::from_rgba_cutout(W, rows.len(), pixels)
+}
+
 struct Tiles {
     floor: Texture3d,
     wall: Texture3d,
     gate: Texture3d,
+    sun: Texture3d,
+    fern: Texture3d,
+    glint: Texture3d,
 }
 
 impl Tiles {
@@ -189,7 +211,85 @@ impl Tiles {
                 _ => [30, 26, 68],
             }
         })?;
-        Ok(Self { floor, wall, gate })
+        let sun = sprite(&[
+            b".......y.......",
+            b"..y...ywy...y..",
+            b"..oy..ywy..yo..",
+            b"...yoooooooy...",
+            b"....oywwwyo....",
+            b"...oywwwwwyo...",
+            b".yyoyw#w#wyoyy.",
+            b"ywwoyw#w#wyowwy",
+            b".yyoywwwwwyoyy.",
+            b"...oyyyyyyyo...",
+            b"....oyyyyyo....",
+            b"...yoooooooy...",
+            b"..oy..oyo..yo..",
+            b"..y...oyo...y..",
+            b".......o.......",
+        ])?;
+        let fern = sprite(&[
+            b".....m.....",
+            b".m..mm...m.",
+            b".mm.gm..mm.",
+            b"..mg.g.mg..",
+            b"m..mggmg..m",
+            b".mm.ggg.mm.",
+            b"..ggggggg..",
+            b"...#####...",
+            b"...#yoy#...",
+            b"....###....",
+        ])?;
+        let glint = sprite(&[b"..y..", b"..w..", b"ywwwy", b"..w..", b"..y.."])?;
+        Ok(Self {
+            floor,
+            wall,
+            gate,
+            sun,
+            fern,
+            glint,
+        })
+    }
+
+    fn draw_sprites(&self, view: &mut Render3d, game: &Vault, time: f32) {
+        let (sin, cos) = time.sin_cos();
+        let hover = Vec3::Y * (0.46 + 0.04 * sin);
+        let orbit = Vec3::new(0.32 * cos, 0.23 * sin, 0.32 * sin);
+        for (z, row) in game.map.iter().enumerate() {
+            for (x, &cell) in row.iter().enumerate() {
+                let base = Vec3::new(x as f32, 0.0, z as f32);
+                match cell {
+                    b'*' => {
+                        let center = base + hover;
+                        view.draw_billboard(center, Vec2::new(0.6, 0.6), &self.sun);
+                        for side in [-1.0, 1.0] {
+                            view.draw_billboard(
+                                center + orbit * side,
+                                Vec2::new(0.12, 0.12),
+                                &self.glint,
+                            );
+                        }
+                    }
+                    b'+' => {
+                        let pot = base + Vec3::new(0.32, 0.15, -0.32);
+                        view.draw_billboard(pot, Vec2::new(0.33, 0.3), &self.fern);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // As the camera crosses the collected sun, its rays spread out of view.
+    fn pickup(&self, view: &mut Render3d, player: Pose, t: f32) {
+        let (dx, dz) = DIRECTIONS[player.facing];
+        let right = Vec3::new(-dz as f32, 0.0, dx as f32);
+        let size = Vec2::new(0.18, 0.18) * (1.0 - t);
+        for ray in 0..8 {
+            let (y, x) = (ray as f32 * FRAC_PI_2 * 0.5).sin_cos();
+            let offset = (right * x + Vec3::Y * y) * (0.14 + 0.35 * t);
+            view.draw_billboard(player.eye() + offset, size, &self.glint);
+        }
     }
 
     // Reuse one quad for the floor and each exposed side of a wall.
@@ -260,13 +360,13 @@ fn main() -> Result<()> {
     let panel = UvMesh3d::new(&quad, &uvs)?;
     let tiles = Tiles::new()?;
     let surfaces = tiles.layout();
-    let sun = Mesh3d::cube();
     let sky: Vec<_> = (0..HEIGHT / 2)
         .map(|y| {
             Color::rgb8(44, 28, 98).lerp(Color::rgb8(255, 135, 119), y as f32 / (HEIGHT / 2) as f32)
         })
         .collect();
     let mut game = Vault::new();
+    let mut picked_up = false;
     let mut previous = game.player;
     let mut view = Render3d::new(WIDTH, HEIGHT, previous.camera(previous, 0.0)?)?;
     let mut commands = VecDeque::new();
@@ -289,6 +389,7 @@ fn main() -> Result<()> {
                 );
             }
             previous = game.player;
+            let suns = game.suns;
             match commands.pop_front() {
                 Some('q') => e.quit(),
                 Some(key) => {
@@ -300,6 +401,7 @@ fn main() -> Result<()> {
                 None if !play => e.quit(),
                 None => {}
             }
+            picked_up = game.suns > suns;
         }
         let t = (phase + 1) as f32 / STEP as f32;
         view.camera = previous
@@ -309,21 +411,10 @@ fn main() -> Result<()> {
         for (pose, texture) in &surfaces {
             view.draw_textured(&panel, *pose, texture);
         }
-        let time = e.frame() as f32 * 0.08;
-        view.light_direction = Vec3::new(-0.4, 0.8, 0.6);
-        for (z, row) in game.map.iter().enumerate() {
-            for (x, &cell) in row.iter().enumerate() {
-                if cell == b'*' {
-                    let pose = Transform3d {
-                        translation: Vec3::new(x as f32, 0.46 + 0.05 * time.sin(), z as f32),
-                        rotation: Vec3::new(time, 0.6, 0.78),
-                        scale: Vec3::new(0.32, 0.32, 0.32),
-                    };
-                    view.draw_mesh(&sun, pose, Color::rgb8(255, 192, 43));
-                }
-            }
+        tiles.draw_sprites(&mut view, &game, e.frame() as f32 * 0.08);
+        if picked_up {
+            tiles.pickup(&mut view, game.player, t);
         }
-        view.light_direction = Vec3::ZERO;
         for (y, &color) in sky.iter().enumerate() {
             e.render.rect(0.0, y as f32, WIDTH as f32, 1.0, color);
         }

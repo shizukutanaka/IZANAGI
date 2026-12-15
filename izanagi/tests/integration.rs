@@ -6,6 +6,60 @@ use izanagi::backend::NullBackend;
 use izanagi::{Color, Engine, Key, Rect, Vec2};
 
 #[test]
+fn billboard_and_mesh_cutouts_share_depth_in_either_order() {
+    use izanagi::render3d::{Texture3d, UvMesh3d};
+    use izanagi::{Camera3d, Mesh3d, Render3d, Transform3d, Vec3};
+
+    let camera =
+        Camera3d::look_at(Vec3::ZERO, -Vec3::Z, Vec3::Y, std::f32::consts::FRAC_PI_2, 0.1).unwrap();
+    let mut view = Render3d::new(8, 8, camera).unwrap();
+    let panel = Mesh3d::new(
+        vec![
+            Vec3::new(-1.0, 1.0, 0.0),
+            Vec3::new(-1.0, -1.0, 0.0),
+            Vec3::new(1.0, -1.0, 0.0),
+            Vec3::new(1.0, 1.0, 0.0),
+        ],
+        vec![[0, 1, 2], [0, 2, 3]],
+    )
+    .unwrap();
+    let uv = [
+        [Vec2::ZERO, Vec2::Y, Vec2::new(1.0, 1.0)],
+        [Vec2::ZERO, Vec2::new(1.0, 1.0), Vec2::X],
+    ];
+    let mapped = UvMesh3d::new(&panel, &uv).unwrap();
+    let cutout =
+        Texture3d::from_rgba_cutout(2, 1, vec![[255, 0, 0, 127], [0, 255, 0, 128]]).unwrap();
+    let white = Texture3d::new(1, 1, vec![[255; 3]]).unwrap();
+    for near_sprite in [true, false] {
+        for near_first in [true, false] {
+            view.clear();
+            for near in [near_first, !near_first] {
+                let distance = if near { 1.0 } else { 2.0 };
+                let center = -Vec3::Z * distance;
+                let texture = if near { &cutout } else { &white };
+                if near == near_sprite {
+                    view.draw_billboard(center, Vec2::new(2.0, 2.0) * distance, texture);
+                } else {
+                    let pose = Transform3d {
+                        translation: center,
+                        scale: Vec3::new(distance, distance, 1.0),
+                        ..Default::default()
+                    };
+                    view.draw_textured(&mapped, pose, texture);
+                }
+            }
+            // An opaque sprite at the same depth cannot overwrite the green.
+            view.draw_billboard(Vec3::new(0.5, 0.0, -1.0), Vec2::new(1.0, 2.0), &white);
+            for row in view.pixels().chunks(8) {
+                assert_eq!(row[..4], [Color::WHITE; 4]);
+                assert_eq!(row[4..], [Color::rgb8(0, 255, 0); 4]);
+            }
+        }
+    }
+}
+
+#[test]
 fn textured_mesh_shares_depth_and_lighting_with_solid_faces() {
     use izanagi::render3d::{Texture3d, UvMesh3d};
     use izanagi::{Camera3d, Mesh3d, Render3d, Transform3d, Vec3};

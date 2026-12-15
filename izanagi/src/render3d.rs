@@ -1,4 +1,4 @@
-//! Opaque 3D meshes on the existing immediate-mode draw list.
+//! Opaque and cutout 3D meshes and billboards on the immediate-mode draw list.
 //!
 //! Build meshes once. Each frame, [clear](Render3d::clear) the depth buffer,
 //! [draw](Render3d::draw_mesh) the instances, then [blit](Render3d::blit)
@@ -146,31 +146,67 @@ impl Mesh3d {
     }
 }
 
-/// Opaque, tightly packed RGB texels in row-major order, starting at top left.
+/// Tightly packed texels in row-major order, starting at top left.
 #[derive(Debug)]
 pub struct Texture3d {
     width: usize,
     height: usize,
-    pixels: Vec<[u8; 3]>,
+    pixels: Texels,
+}
+
+#[derive(Debug)]
+enum Texels {
+    Rgb(Vec<[u8; 3]>),
+    Cutout(Vec<[u8; 4]>),
 }
 
 impl Texture3d {
-    /// Both dimensions must be positive and match the number of pixels.
+    /// Opaque RGB. Both dimensions must be positive and match the pixel count.
     pub fn new(width: usize, height: usize, pixels: Vec<[u8; 3]>) -> Result<Self> {
-        if pixels.is_empty() || width.checked_mul(height) != Some(pixels.len()) {
-            return Err(Error::Config("invalid 3D texture dimensions".into()));
-        }
+        Self::validate(width, height, pixels.len())?;
         Ok(Self {
             width,
             height,
-            pixels,
+            pixels: Texels::Rgb(pixels),
         })
+    }
+
+    /// RGBA with a binary cutout. Alpha below 128 leaves both color and
+    /// depth untouched. All other texels are opaque. Dimensions must be
+    /// positive and match the pixel count.
+    pub fn from_rgba_cutout(width: usize, height: usize, pixels: Vec<[u8; 4]>) -> Result<Self> {
+        Self::validate(width, height, pixels.len())?;
+        Ok(Self {
+            width,
+            height,
+            pixels: Texels::Cutout(pixels),
+        })
+    }
+
+    fn validate(width: usize, height: usize, count: usize) -> Result<()> {
+        if count == 0 || width.checked_mul(height) != Some(count) {
+            return Err(Error::Config("invalid 3D texture dimensions".into()));
+        }
+        Ok(())
     }
 
     fn sample(&self, uv: Vec2) -> Color {
         let x = ((uv.x * self.width as f32) as usize).min(self.width - 1);
         let y = ((uv.y * self.height as f32) as usize).min(self.height - 1);
-        let [r, g, b] = self.pixels[y * self.width + x];
+        self.texel(y * self.width + x)
+    }
+
+    fn texel(&self, index: usize) -> Color {
+        let [r, g, b] = match &self.pixels {
+            Texels::Rgb(pixels) => pixels[index],
+            Texels::Cutout(pixels) => {
+                let [r, g, b, alpha] = pixels[index];
+                if alpha < 128 {
+                    return Color::CLEAR;
+                }
+                [r, g, b]
+            }
+        };
         Color::rgb8(r, g, b)
     }
 }
@@ -264,7 +300,7 @@ impl Render3d {
         });
     }
 
-    /// Draw an opaque texture with perspective-correct nearest-neighbor
+    /// Draw a texture with perspective-correct nearest-neighbor
     /// sampling. UVs outside the unit square clamp to the nearest edge.
     /// Shares depth testing and directional light with [Self::draw_mesh].
     pub fn draw_textured(
@@ -274,10 +310,58 @@ impl Render3d {
         texture: &Texture3d,
     ) {
         self.draw_faces(mesh.mesh, instance, |view, index, positions, light| {
-            view.clip_triangle(positions, mesh.uvs[index], |uv| {
-                (texture.sample(uv) * light).with_alpha(1.0)
-            });
+            let tint = Color::rgba(light, light, light, 1.0);
+            view.clip_triangle(positions, mesh.uvs[index], |uv| texture.sample(uv) * tint);
         });
+    }
+
+    /// Draw a screen-aligned, unlit sprite centered at a world position.
+    /// Size is the width and height in world units. The image stays upright
+    /// on screen, uses nearest sampling and shares depth with meshes. Exact
+    /// depth ties keep the first draw. Nonpositive sizes, nonfinite inputs
+    /// and centers closer than the near plane are skipped.
+    pub fn draw_billboard(&mut self, center: Vec3, size: Vec2, texture: &Texture3d) {
+        let p = self.camera.view_vector(center - self.camera.eye);
+        if !finite(p)
+            || p.z < self.camera.near
+            || size.x <= 0.0
+            || size.y <= 0.0
+            || !size.x.is_finite()
+            || !size.y.is_finite()
+        {
+            return;
+        }
+        // Every pixel lies at the same camera-space depth. Project once,
+        // then map pixel centers directly into the original, unclipped image.
+        let scale = self.height as f64 * 0.5 * f64::from(self.camera.focal) / f64::from(p.z);
+        let width = scale * f64::from(size.x);
+        let height = scale * f64::from(size.y);
+        let left = self.width as f64 * 0.5 + scale * f64::from(p.x) - width * 0.5;
+        let top = self.height as f64 * 0.5 - scale * f64::from(p.y) - height * 0.5;
+        // Half-open coverage keeps adjacent sprites from painting each other.
+        let first = |edge: f64| (edge - 0.5).ceil() as usize;
+        let x0 = first(left);
+        let y0 = first(top);
+        let x1 = first(left + width).min(self.width);
+        let y1 = first(top + height).min(self.height);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let depth = p.z.recip();
+        let du = texture.width as f64 / width;
+        let dv = texture.height as f64 / height;
+        for y in y0..y1 {
+            let v = (((y as f64 + 0.5 - top) * dv) as usize).min(texture.height - 1);
+            let row = v * texture.width;
+            for x in x0..x1 {
+                let index = y * self.width + x;
+                if depth <= self.depth[index] {
+                    continue;
+                }
+                let u = (((x as f64 + 0.5 - left) * du) as usize).min(texture.width - 1);
+                self.write_texel(index, depth, texture.texel(row + u));
+            }
+        }
     }
 
     fn draw_faces(
@@ -410,7 +494,6 @@ impl Render3d {
                 let depth = (sum * inv_area) as f32;
                 let index = y * self.width + x;
                 if depth > self.depth[index] && depth.is_finite() {
-                    self.depth[index] = depth;
                     // Divide the UV/z plane by 1/z only for visible texels.
                     // A constant shader lets the compiler elide all UV work.
                     let [s, t, r] = corners.map(|corner| corner.uv);
@@ -418,10 +501,20 @@ impl Render3d {
                     let interpolate = |x: f32, y: f32, z: f32| {
                         ((u * f64::from(x) + v * f64::from(y) + w * f64::from(z)) * inv) as f32
                     };
-                    self.colors[index] =
+                    let color =
                         shade(Vec2::new(interpolate(s.x, t.x, r.x), interpolate(s.y, t.y, r.y)));
+                    self.write_texel(index, depth, color);
                 }
             }
+        }
+    }
+
+    // A cutout hole must leave the existing depth intact, even when its
+    // background will only be drawn later.
+    fn write_texel(&mut self, index: usize, depth: f32, color: Color) {
+        if color.a > 0.0 {
+            self.colors[index] = color;
+            self.depth[index] = depth;
         }
     }
 
@@ -489,9 +582,59 @@ mod tests {
         assert!(Texture3d::new(0, 1, vec![]).is_err());
         assert!(Texture3d::new(1, 2, vec![[0; 3]]).is_err());
         assert!(Texture3d::new(usize::MAX, 2, vec![[0; 3]]).is_err());
+        assert!(Texture3d::from_rgba_cutout(0, 1, vec![]).is_err());
+        assert!(Texture3d::from_rgba_cutout(2, 1, vec![[0; 4]]).is_err());
+        assert!(Texture3d::from_rgba_cutout(usize::MAX, 2, vec![[0; 4]]).is_err());
         let texture = Texture3d::new(2, 1, vec![[255; 3], [0; 3]]).unwrap();
         assert_eq!(texture.sample(Vec2::new(-1.0, 0.0)), Color::WHITE);
         assert_eq!(texture.sample(Vec2::new(2.0, 1.0)), Color::BLACK);
+    }
+
+    #[test]
+    fn billboard_preserves_texels_when_clipped_and_uses_camera_axes() {
+        let eye = Vec3::new(3.0, 2.0, 1.0);
+        let camera = Camera3d::look_at(eye, eye + Vec3::X, Vec3::Z, FRAC_PI_2, 1.0).unwrap();
+        let mut view = Render3d::new(12, 8, camera).unwrap();
+        let texture = Texture3d::new(4, 4, (0..16).map(|i| [i, 0, 0]).collect()).unwrap();
+        // Camera right is -Y and up is +Z. Project the center onto the
+        // top left of the viewport, leaving the bottom right quarter.
+        let center = eye + Vec3::new(2.0, 3.0, 2.0);
+        view.draw_billboard(center, Vec2::new(4.0, 2.0), &texture);
+        for (index, &pixel) in view.pixels().iter().enumerate() {
+            let (x, y) = (index % 12, index / 12);
+            let expected = if x < 4 && y < 2 {
+                Color::rgb8((10 + y * 4 + x / 2) as u8, 0, 0)
+            } else {
+                Color::CLEAR
+            };
+            assert_eq!(pixel, expected);
+        }
+    }
+
+    #[test]
+    fn billboard_obeys_near_plane_size_and_pixel_center_bounds() {
+        let mut view = Render3d::new(8, 8, camera()).unwrap();
+        let texture = Texture3d::new(1, 1, vec![[255; 3]]).unwrap();
+        let size = Vec2::new(1.0, 1.0);
+        for position in [
+            Vec3::Z,
+            -Vec3::Z * 0.99,
+            Vec3::X * f32::NAN,
+            Vec3::new(8.0, 0.0, -2.0),
+        ] {
+            view.draw_billboard(position, size, &texture);
+        }
+        for invalid in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            view.draw_billboard(-Vec3::Z, Vec2::new(invalid, 1.0), &texture);
+            view.draw_billboard(-Vec3::Z, Vec2::new(1.0, invalid), &texture);
+        }
+        assert!(view.pixels().iter().all(|&p| p == Color::CLEAR));
+        view.draw_billboard(-Vec3::Z, size, &texture);
+        assert_eq!(view.pixels().iter().filter(|&&p| p == Color::WHITE).count(), 16);
+        view.clear();
+        view.draw_billboard(-Vec3::Z * 4.0, size, &texture);
+        assert_eq!(view.pixels().iter().filter(|&&p| p == Color::WHITE).count(), 1);
+        assert_eq!(view.pixels()[3 * 8 + 3], Color::WHITE);
     }
 
     #[test]
