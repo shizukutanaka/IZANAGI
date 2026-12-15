@@ -234,13 +234,87 @@ impl<'a> UvMesh3d<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Projection {
+    ClipNear,
+    Direct,
+}
+
+// World-space limits of a fixed mesh.
+#[derive(Clone, Copy)]
+struct Bounds3d {
+    min: Vec3,
+    max: Vec3,
+}
+
+impl Bounds3d {
+    fn enclosing(vertices: &[Vec3]) -> Self {
+        let mut min = vertices[0];
+        let mut max = min;
+        for &p in &vertices[1..] {
+            min = Vec3::new(min.x.min(p.x), min.y.min(p.y), min.z.min(p.z));
+            max = Vec3::new(max.x.max(p.x), max.y.max(p.y), max.z.max(p.z));
+        }
+        Self { min, max }
+    }
+
+    // Match the vertex dot product's evaluation order, including rounding.
+    fn support(self, axis: Vec3) -> f32 {
+        Vec3::new(
+            if axis.x < 0.0 { self.min.x } else { self.max.x },
+            if axis.y < 0.0 { self.min.y } else { self.max.y },
+            if axis.z < 0.0 { self.min.z } else { self.max.z },
+        )
+        .dot(axis)
+    }
+
+    // None only when the entire box misses the viewport.
+    fn projection(self, view: &Render3d) -> Option<Projection> {
+        let camera = view.camera;
+        let relative = Self {
+            min: self.min - camera.eye,
+            max: self.max - camera.eye,
+        };
+        let far = relative.support(camera.forward);
+        if far < camera.near {
+            return None;
+        }
+        // Leave boxes crossing the near plane to the triangle clipper.
+        let near = -relative.support(-camera.forward);
+        if !far.is_finite() || !near.is_finite() || near < camera.near {
+            return Some(Projection::ClipNear);
+        }
+        // The farthest depth gives the smallest displacement from the
+        // screen center on a given side. Use the same projection as the
+        // rasterizer so a boundary pixel is never rounded out of view.
+        let inv_z = far.recip();
+        let focal = camera.focal * (view.height as f32 * 0.5);
+        let misses = |axis: Vec3, size: usize| {
+            let half = size as f32 * 0.5;
+            half + relative.support(axis) * inv_z * focal <= 0.0
+                || (half - relative.support(-axis) * inv_z * focal) as usize >= size
+        };
+        if misses(camera.right, view.width) || misses(-camera.up, view.height) {
+            None
+        } else {
+            Some(Projection::Direct)
+        }
+    }
+}
+
+struct Placement<'a> {
+    bounds: Bounds3d,
+    texture: &'a Texture3d,
+}
+
 /// Fixed placements of a textured mesh, ready for [Render3d::draw_static].
-/// Stores one world-space position per vertex per instance. Mesh indices,
-/// UVs and textures are shared. Rebuild when the placements change.
+/// Stores one world-space position per vertex per instance and a bounding
+/// box per instance for visibility checks. Mesh indices, UVs and textures
+/// are shared. Rebuild when the placements change.
 pub struct StaticBatch3d<'a> {
     layout: &'a UvMesh3d<'a>,
     positions: Vec<Vec3>,
-    textures: Vec<&'a Texture3d>,
+    placements: Vec<Placement<'a>>,
 }
 
 impl<'a> StaticBatch3d<'a> {
@@ -256,30 +330,38 @@ impl<'a> StaticBatch3d<'a> {
             .len()
             .checked_mul(instances.len())
             .ok_or_else(oversized)?;
-        let mut positions = Vec::new();
-        let mut textures = Vec::new();
-        positions
+        let mut batch = Self {
+            layout,
+            positions: Vec::new(),
+            placements: Vec::new(),
+        };
+        if count == 0 {
+            return Ok(batch);
+        }
+        batch
+            .positions
             .try_reserve_exact(count)
             .map_err(|_| oversized())?;
-        textures
+        batch
+            .placements
             .try_reserve_exact(instances.len())
             .map_err(|_| oversized())?;
         for &(instance, texture) in instances {
+            let start = batch.positions.len();
             let transform = instance.transform();
             for &vertex in vertices {
                 let position = transform(vertex);
                 if !finite(position) {
                     return Err(Error::Config("nonfinite static vertex".into()));
                 }
-                positions.push(position);
+                batch.positions.push(position);
             }
-            textures.push(texture);
+            batch.placements.push(Placement {
+                bounds: Bounds3d::enclosing(&batch.positions[start..]),
+                texture,
+            });
         }
-        Ok(Self {
-            layout,
-            positions,
-            textures,
-        })
+        Ok(batch)
     }
 }
 
@@ -344,7 +426,7 @@ impl Render3d {
     /// The nearest surface wins, with the first draw winning exact ties.
     pub fn draw_mesh(&mut self, mesh: &Mesh3d, instance: Transform3d, color: Color) {
         let vertices = mesh.vertices.iter().copied().map(instance.transform());
-        self.draw_faces(mesh, vertices, |view, _, positions, light| {
+        self.draw_faces(mesh, vertices, self.view_light(), |view, _, positions, light| {
             let face = (color * light).with_alpha(1.0);
             view.clip_triangle(positions, [Vec2::ZERO; 3], |_| face);
         });
@@ -360,20 +442,41 @@ impl Render3d {
         texture: &Texture3d,
     ) {
         let vertices = mesh.mesh.vertices.iter().copied().map(instance.transform());
-        self.draw_textured_vertices(mesh, vertices, texture);
+        self.draw_textured_vertices(
+            mesh,
+            vertices,
+            texture,
+            self.view_light(),
+            Projection::ClipNear,
+        );
     }
 
     /// Draw fixed instances in order with the current camera and lighting.
+    /// Skip instances whose bounds fall entirely outside the view.
     /// Depth and cutouts behave as in [Self::draw_textured].
     pub fn draw_static(&mut self, batch: &StaticBatch3d<'_>) {
         let stride = batch.layout.mesh.vertices.len();
         if stride == 0 {
             return;
         }
+        let light = self.view_light();
         let instances = batch.positions.chunks_exact(stride);
-        for (vertices, texture) in instances.zip(&batch.textures) {
-            self.draw_textured_vertices(batch.layout, vertices.iter().copied(), texture);
+        for (vertices, placement) in instances.zip(&batch.placements) {
+            let Some(projection) = placement.bounds.projection(self) else {
+                continue;
+            };
+            self.draw_textured_vertices(
+                batch.layout,
+                vertices.iter().copied(),
+                placement.texture,
+                light,
+                projection,
+            );
         }
+    }
+
+    fn view_light(&self) -> Vec3 {
+        self.camera.view_vector(self.light_direction.normalize())
     }
 
     fn draw_textured_vertices(
@@ -381,10 +484,23 @@ impl Render3d {
         mesh: &UvMesh3d<'_>,
         vertices: impl Iterator<Item = Vec3>,
         texture: &Texture3d,
+        light: Vec3,
+        projection: Projection,
     ) {
-        self.draw_faces(mesh.mesh, vertices, |view, index, positions, light| {
+        self.draw_faces(mesh.mesh, vertices, light, |view, index, positions, light| {
             let tint = Color::rgba(light, light, light, 1.0);
-            view.clip_triangle(positions, mesh.uvs[index], |uv| texture.sample(uv) * tint);
+            let shade = |uv| texture.sample(uv) * tint;
+            let uvs = mesh.uvs[index];
+            match projection {
+                Projection::ClipNear => view.clip_triangle(positions, uvs, shade),
+                Projection::Direct => {
+                    let projected = [0, 1, 2].map(|i| Corner {
+                        position: view.project(positions[i]),
+                        uv: uvs[i],
+                    });
+                    view.rasterize(projected, shade);
+                }
+            }
         });
     }
 
@@ -441,13 +557,13 @@ impl Render3d {
         &mut self,
         mesh: &Mesh3d,
         vertices: impl Iterator<Item = Vec3>,
+        light: Vec3,
         mut draw: impl FnMut(&mut Self, usize, [Vec3; 3], f32),
     ) {
         let camera = self.camera;
         self.view.clear();
         self.view
             .extend(vertices.map(|p| camera.view_vector(p - camera.eye)));
-        let light = camera.view_vector(self.light_direction.normalize());
         for (index, &[i, j, k]) in mesh.triangles.iter().enumerate() {
             let [a, b, c] = [self.view[i], self.view[j], self.view[k]];
             if a.z < camera.near && b.z < camera.near && c.z < camera.near {
@@ -504,28 +620,35 @@ impl Render3d {
             }
             prev = p;
         }
-        let half_h = self.height as f32 * 0.5;
-        let focal = self.camera.focal * half_h;
         for corner in &mut polygon[..count] {
-            let p = &mut corner.position;
-            let inv_z = p.z.recip();
-            *p = Vec3::new(
-                self.width as f32 * 0.5 + p.x * inv_z * focal,
-                half_h - p.y * inv_z * focal,
-                inv_z,
-            );
+            corner.position = self.project(corner.position);
         }
         for i in 2..count {
             self.rasterize([polygon[0], polygon[i - 1], polygon[i]], shade);
         }
     }
 
+    fn project(&self, p: Vec3) -> Vec3 {
+        let half_h = self.height as f32 * 0.5;
+        let focal = self.camera.focal * half_h;
+        let inv_z = p.z.recip();
+        Vec3::new(
+            self.width as f32 * 0.5 + p.x * inv_z * focal,
+            half_h - p.y * inv_z * focal,
+            inv_z,
+        )
+    }
+
     fn rasterize(&mut self, corners: [Corner; 3], shade: impl Fn(Vec2) -> Color) {
         let [a, b, c] = corners.map(|v| v.position);
-        let left = a.x.min(b.x).min(c.x) as usize;
-        let top = a.y.min(b.y).min(c.y) as usize;
-        let right = (a.x.max(b.x).max(c.x).ceil() as usize).min(self.width);
-        let bottom = (a.y.max(b.y).max(c.y).ceil() as usize).min(self.height);
+        // Only visit pixel centers inside the closed projected bounds.
+        // A center exactly on either edge must still reach the edge test.
+        let first = |lo: f32| (f64::from(lo) - 0.5).ceil() as usize;
+        let end = |hi: f32| (f64::from(hi) + 0.5) as usize;
+        let left = first(a.x.min(b.x).min(c.x));
+        let top = first(a.y.min(b.y).min(c.y));
+        let right = end(a.x.max(b.x).max(c.x)).min(self.width);
+        let bottom = end(a.y.max(b.y).max(c.y)).min(self.height);
         if left >= right || top >= bottom {
             return;
         }
@@ -674,6 +797,81 @@ mod tests {
         let layout = UvMesh3d::new(&mesh, &[[Vec2::ZERO; 3]]).unwrap();
         view.draw_static(&StaticBatch3d::new(&layout, &[]).unwrap());
         assert!(view.pixels().iter().all(|&p| p == Color::CLEAR));
+    }
+
+    #[test]
+    fn triangle_bounds_include_pixel_centers_on_all_four_edges() {
+        let mut view = Render3d::new(4, 4, camera()).unwrap();
+        let mesh = triangle([
+            Vec3::new(-0.75, 0.75, -1.0),
+            Vec3::new(0.75, 0.75, -1.0),
+            Vec3::new(-0.75, -0.75, -1.0),
+        ]);
+        view.draw_mesh(&mesh, Transform3d::default(), Color::WHITE);
+        for (i, &pixel) in view.pixels().iter().enumerate() {
+            let inside = i % 4 + i / 4 <= 3;
+            assert_eq!(pixel, if inside { Color::WHITE } else { Color::CLEAR });
+        }
+    }
+
+    #[test]
+    fn static_bounds_reject_only_wholly_outside_placements() {
+        let view = Render3d::new(16, 8, camera()).unwrap();
+        let projection = |center: Vec3| {
+            let extent = Vec3::new(0.25, 0.25, 0.25);
+            Bounds3d::enclosing(&[center - extent, center + extent]).projection(&view)
+        };
+        assert!(projection(-Vec3::Z * 0.5).is_none());
+        assert!(matches!(projection(-Vec3::Z), Some(Projection::ClipNear)));
+        assert!(matches!(projection(-Vec3::Z * 1.25), Some(Projection::Direct)));
+        for axis in [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y] {
+            let distance = if axis.x == 0.0 { 2.0 } else { 4.0 };
+            let boundary = axis * distance - Vec3::Z * 2.0;
+            assert!(matches!(projection(boundary), Some(Projection::Direct)));
+            assert!(projection(boundary + axis).is_none());
+        }
+    }
+
+    #[test]
+    fn static_culling_matches_color_and_depth_with_a_rotated_camera() {
+        let mesh = Mesh3d::cube();
+        let uvs = [[Vec2::ZERO, Vec2::X, Vec2::Y]; 12];
+        let layout = UvMesh3d::new(&mesh, &uvs).unwrap();
+        let texture = Texture3d::new(1, 1, vec![[255, 80, 30]]).unwrap();
+        let eye = Vec3::new(3.0, 2.0, -1.0);
+        let forward = Vec3::new(1.0, 0.0, 1.0).normalize();
+        let camera = Camera3d::look_at(eye, eye + forward, Vec3::Z, FRAC_PI_2, 1.0).unwrap();
+        let mut view = Render3d::new(33, 25, camera).unwrap();
+        view.light_direction = Vec3::Y;
+        // The first placement is behind us. The others cross the near
+        // plane or straddle a viewport edge with their centers outside.
+        let instances = [
+            -forward,
+            forward,
+            forward * 3.0 + camera.right * 4.1,
+            forward * 3.0 - camera.up * 3.1,
+        ]
+        .map(|offset| {
+            (
+                Transform3d {
+                    translation: eye + offset,
+                    scale: Vec3::new(-1.0, 1.5, 0.75),
+                    rotation: Vec3::Z * 0.4,
+                },
+                &texture,
+            )
+        });
+        let batch = StaticBatch3d::new(&layout, &instances).unwrap();
+        for (pose, texture) in instances {
+            view.draw_textured(&layout, pose, texture);
+        }
+        let colors = view.colors.clone();
+        let depth = view.depth.clone();
+        assert!(depth.iter().any(|&z| z > 0.0));
+        view.clear();
+        view.draw_static(&batch);
+        assert_eq!(view.colors, colors);
+        assert_eq!(view.depth, depth);
     }
 
     #[test]
