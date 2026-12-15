@@ -55,6 +55,41 @@ fn finite(v: Vec3) -> bool {
     v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
 }
 
+// Project a light sphere onto one screen axis, rounding out to whole pixels.
+// The caller has already excluded spheres entirely behind the eye.
+fn light_span(axis: f32, z: f64, radius: f64, focal: f64, size: usize) -> std::ops::Range<usize> {
+    let axis = f64::from(axis);
+    let half = size as f64 * 0.5;
+    let far = z + radius;
+    if z <= radius {
+        // Crossing the eye plane leaves one or both ends unbounded. Use
+        // the far side of the enclosing box for any remaining bound.
+        if axis > radius {
+            return (half + focal * (axis - radius) / far) as usize..size;
+        }
+        if axis < -radius {
+            return 0..(half + focal * (axis + radius) / far).ceil() as usize;
+        }
+        return 0..size;
+    }
+    // The two tangent rays satisfy (axis - slope*z)² = r²*(1 + slope²).
+    // Use the product of the roots for the smaller magnitude root to
+    // avoid cancellation as the sphere approaches the eye plane.
+    let denominator = (z - radius) * far;
+    let spread = radius * (axis * axis + denominator).sqrt();
+    let numerator = axis.abs() * z + spread;
+    let outer = numerator / denominator;
+    let inner = (axis * axis - radius * radius) / numerator;
+    let (lo, hi) = if axis < 0.0 {
+        (-outer, -inner)
+    } else {
+        (inner, outer)
+    };
+    let start = half + focal * lo;
+    let end = half + focal * hi;
+    start as usize..(end.ceil() as usize).min(size)
+}
+
 /// Instance transform. Default is the identity.
 #[derive(Clone, Copy, Debug)]
 pub struct Transform3d {
@@ -553,6 +588,63 @@ impl Render3d {
         }
     }
 
+    /// Add a radial glow to surfaces already drawn with the current camera.
+    /// Uses distance in world units, without surface normals or cast shadows.
+    /// The added RGB is scaled by the light's alpha and (1 - distance²/radius²)²
+    /// inside the sphere. Light channels clamp to [0, 1]. Depth, coverage and
+    /// subsequent draws are unaffected. Invalid inputs and nonpositive radii
+    /// are ignored.
+    pub fn add_point_light(&mut self, center: Vec3, radius: f32, color: Color) {
+        let light = self.camera.view_vector(center - self.camera.eye);
+        if !finite(light)
+            || !radius.is_finite()
+            || radius <= 0.0
+            || ![color.r, color.g, color.b, color.a]
+                .iter()
+                .all(|c| c.is_finite())
+            || color.a <= 0.0
+        {
+            return;
+        }
+        let color = color.saturate();
+        let radius = f64::from(radius);
+        let radius_sq = radius * radius;
+        let light_z = f64::from(light.z);
+        if light_z + radius <= 0.0 {
+            return;
+        }
+        let half_w = self.width as f64 * 0.5;
+        let half_h = self.height as f64 * 0.5;
+        let focal = half_h * f64::from(self.camera.focal);
+        let columns = light_span(light.x, light_z, radius, focal, self.width);
+        if columns.is_empty() {
+            return;
+        }
+        for y in light_span(-light.y, light_z, radius, focal, self.height) {
+            let ray_y = (half_h - (y as f64 + 0.5)) / focal;
+            for x in columns.clone() {
+                let index = y * self.width + x;
+                let depth = self.depth[index];
+                if depth == 0.0 {
+                    continue;
+                }
+                let z = f64::from(depth).recip();
+                let dz = z - light_z;
+                let dx = (x as f64 + 0.5 - half_w) / focal * z - f64::from(light.x);
+                let dy = ray_y * z - f64::from(light.y);
+                let distance_sq = dx * dx + dy * dy + dz * dz;
+                if distance_sq < radius_sq {
+                    let weight = 1.0 - distance_sq / radius_sq;
+                    let gain = (weight * weight) as f32 * color.a;
+                    let pixel = &mut self.colors[index];
+                    pixel.r = (pixel.r + color.r * gain).min(1.0);
+                    pixel.g = (pixel.g + color.g * gain).min(1.0);
+                    pixel.b = (pixel.b + color.b * gain).min(1.0);
+                }
+            }
+        }
+    }
+
     fn draw_faces(
         &mut self,
         mesh: &Mesh3d,
@@ -783,6 +875,49 @@ mod tests {
         let texture = Texture3d::new(2, 1, vec![[255; 3], [0; 3]]).unwrap();
         assert_eq!(texture.sample(Vec2::new(-1.0, 0.0)), Color::WHITE);
         assert_eq!(texture.sample(Vec2::new(2.0, 1.0)), Color::BLACK);
+    }
+
+    #[test]
+    fn point_light_bounds_match_full_screen_at_the_eye_and_viewport_edges() {
+        let mut view = Render3d::new(12, 8, camera()).unwrap();
+        let texture = Texture3d::new(1, 1, vec![[0; 3]]).unwrap();
+        for center in [
+            Vec3::new(3.2, -2.1, -2.5),
+            Vec3::new(-3.2, 2.1, -2.5),
+            Vec3::new(3.1, 0.0, -1.0),
+            Vec3::new(-3.1, 0.0, -1.0),
+            Vec3::new(0.0, 0.0, 0.25),
+        ] {
+            view.clear();
+            view.draw_billboard(-Vec3::Z * 1.5, Vec2::new(6.0, 6.0), &texture);
+            view.add_point_light(center, 2.0, Color::WHITE);
+            let mut lit = 0;
+            for (i, pixel) in view.pixels().iter().enumerate() {
+                let x = (i % 12) as f32 + 0.5 - 6.0;
+                let y = 4.0 - ((i / 12) as f32 + 0.5);
+                let delta = Vec3::new(x * 0.375, y * 0.375, -1.5) - center;
+                let weight = (1.0 - delta.dot(delta) / 4.0).max(0.0);
+                assert!((pixel.r - weight * weight).abs() < 1e-6);
+                lit += usize::from(pixel.r > 0.0);
+            }
+            assert!(lit > 0);
+        }
+    }
+
+    #[test]
+    fn point_lights_skip_invalid_inputs_and_surfaces_outside_the_radius() {
+        let mut view = Render3d::new(3, 3, camera()).unwrap();
+        let texture = Texture3d::new(1, 1, vec![[0; 3]]).unwrap();
+        let center = -Vec3::Z;
+        view.draw_billboard(center, Vec2::new(3.0, 3.0), &texture);
+        for radius in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            view.add_point_light(center, radius, Color::WHITE);
+        }
+        view.add_point_light(center * f32::NAN, 1.0, Color::WHITE);
+        view.add_point_light(center, 1.0, Color::WHITE.with_alpha(f32::NAN));
+        view.add_point_light(center * 3.0, 1.0, Color::WHITE);
+        view.add_point_light(-center, 0.5, Color::WHITE);
+        assert_eq!(view.pixels(), [Color::BLACK; 9]);
     }
 
     #[test]

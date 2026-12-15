@@ -6,6 +6,32 @@ use izanagi::backend::NullBackend;
 use izanagi::{Color, Engine, Key, Rect, Vec2};
 
 #[test]
+fn point_lights_use_world_distance_and_leave_depth_and_empty_pixels_intact() {
+    use izanagi::render3d::Texture3d;
+    use izanagi::{Camera3d, Render3d, Vec3};
+
+    let eye = Vec3::new(3.0, 1.0, -7.0);
+    let center = eye + Vec3::X * 2.0;
+    let camera = Camera3d::look_at(eye, center, Vec3::Y, std::f32::consts::FRAC_PI_2, 0.1).unwrap();
+    let mut view = Render3d::new(8, 4, camera).unwrap();
+    let black = Texture3d::new(1, 1, vec![[0; 3]]).unwrap();
+    let white = Texture3d::new(1, 1, vec![[255; 3]]).unwrap();
+    let size = Vec2::new(4.0, 4.0);
+    view.draw_billboard(center, size, &black);
+    // Each pixel spans one world unit, screen right points along +Z.
+    let light = center + Vec3::Y * 0.5 + Vec3::Z * 1.5;
+    view.add_point_light(light, 2.0, Color::rgba(1.0, 0.0, 0.0, 0.5));
+    view.add_point_light(light, 1.0, Color::rgba(0.75, 1.0, 0.0, 1.0));
+    view.draw_billboard(center, size, &white);
+    assert_eq!(view.pixels()[13], Color::rgba(1.0, 1.0, 0.0, 1.0));
+    assert_eq!(view.pixels()[12], Color::rgba(0.28125, 0.0, 0.0, 1.0));
+    assert_eq!(view.pixels()[11], Color::BLACK);
+    assert_eq!(view.pixels()[14], Color::CLEAR);
+    view.draw_billboard(eye + Vec3::X, size, &white);
+    assert_eq!(view.pixels()[13], Color::WHITE);
+}
+
+#[test]
 fn static_placements_preserve_texture_order_and_follow_the_view() {
     use izanagi::render3d::{StaticBatch3d, Texture3d, UvMesh3d};
     use izanagi::{Camera3d, Mesh3d, Render3d, Transform3d, Vec3};

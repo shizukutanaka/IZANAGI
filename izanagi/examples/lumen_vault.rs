@@ -1,4 +1,4 @@
-//! Lumen Vault — collect the two suns and enter the gate.
+//! Lumen Vault — collect the two suns and enter the gate when it glows mint.
 //! Run with --play for keyboard input, --terminal for an animated solution,
 //! or no arguments for the same replay without a display.
 
@@ -78,6 +78,18 @@ impl Vault {
         self.suns.iter().filter(|sun| sun.is_none()).count()
     }
 
+    fn gate_open(&self) -> bool {
+        self.suns.iter().all(Option::is_none)
+    }
+
+    fn gate_color(&self) -> Color {
+        if self.gate_open() {
+            Color::rgb8(34, 247, 184)
+        } else {
+            Color::rgb8(255, 54, 74)
+        }
+    }
+
     fn escaped(&self) -> bool {
         MAP[self.player.z as usize][self.player.x as usize] == b'E'
     }
@@ -95,7 +107,7 @@ impl Vault {
                 let z = self.player.z + sign * dz;
                 // The outside ring is solid, so a move never leaves the map.
                 let tile = MAP[z as usize][x as usize];
-                if tile == b'#' || (tile == b'E' && self.collected() < self.suns.len()) {
+                if tile == b'#' || (tile == b'E' && !self.gate_open()) {
                     return;
                 }
                 for sun in &mut self.suns {
@@ -111,13 +123,12 @@ impl Vault {
 
     fn hud(&self, render: &mut Render) {
         let gold = Color::rgb8(255, 193, 59);
-        let mint = Color::rgb8(60, 247, 208);
         render.rect(1.0, 1.0, 20.0, 16.0, Color::rgb8(11, 9, 32));
         for (z, row) in MAP.iter().enumerate() {
             for (x, &tile) in row.iter().enumerate() {
                 let color = match tile {
                     b'#' => Color::rgb8(76, 72, 123),
-                    b'E' => mint,
+                    b'E' => self.gate_color(),
                     _ => continue,
                 };
                 render.rect(2.0 + x as f32 * 2.0, 2.0 + z as f32 * 2.0, 2.0, 2.0, color);
@@ -134,7 +145,7 @@ impl Vault {
         let collected = self.collected();
         let goal = if self.escaped() {
             "Escaped!"
-        } else if collected == self.suns.len() {
+        } else if self.gate_open() {
             "Reach the mint gate"
         } else {
             "Collect both gold suns"
@@ -196,6 +207,12 @@ struct Tiles {
     glint: Texture3d,
 }
 
+struct Layout<'a> {
+    surfaces: StaticBatch3d<'a>,
+    ferns: Vec<Vec3>,
+    gate: Vec3,
+}
+
 impl Tiles {
     fn new() -> Result<Self> {
         let floor = tile(|x, y| {
@@ -223,8 +240,8 @@ impl Tiles {
             let arch = dx.max(6usize.saturating_sub(y) + dx / 2);
             match arch {
                 0..=4 if dx + y.abs_diff(8) <= 2 => [240, 255, 200],
-                0..=4 => [16, 112, 120],
-                5 => [79, 255, 198],
+                0..=4 => [16, 21, 48],
+                5 => [141, 154, 180],
                 _ => [30, 26, 68],
             }
         })?;
@@ -274,6 +291,7 @@ impl Tiles {
         let orbit = Vec3::new(0.32 * cos, 0.23 * sin, 0.32 * sin);
         for &(x, z) in game.suns.iter().flatten() {
             let center = Vec3::new(x as f32, 0.0, z as f32) + hover;
+            view.add_point_light(center, 1.3 + 0.1 * cos, Color::rgb8(255, 124, 14));
             view.draw_billboard(center, Vec2::new(0.6, 0.6), &self.sun);
             for side in [-1.0, 1.0] {
                 view.draw_billboard(center + orbit * side, Vec2::new(0.12, 0.12), &self.glint);
@@ -283,6 +301,7 @@ impl Tiles {
 
     // As the camera crosses the collected sun, its rays spread out of view.
     fn pickup(&self, view: &mut Render3d, player: Pose, t: f32) {
+        view.add_point_light(player.eye(), 1.3 + t, Color::rgb8(255, 171, 45).with_alpha(1.0 - t));
         let (dx, dz) = DIRECTIONS[player.facing];
         let right = Vec3::new(-dz as f32, 0.0, dx as f32);
         let size = Vec2::new(0.18, 0.18) * (1.0 - t);
@@ -294,9 +313,10 @@ impl Tiles {
     }
 
     // Reuse one quad for the floor and each exposed side of a wall.
-    fn layout<'a>(&'a self, panel: &'a UvMesh3d<'a>) -> Result<(StaticBatch3d<'a>, Vec<Vec3>)> {
+    fn layout<'a>(&'a self, panel: &'a UvMesh3d<'a>) -> Result<Layout<'a>> {
         let mut surfaces = Vec::new();
         let mut ferns = Vec::new();
+        let mut gate = None;
         for (z, row) in MAP.iter().enumerate() {
             for (x, &cell) in row.iter().enumerate() {
                 if cell == b'#' {
@@ -305,6 +325,8 @@ impl Tiles {
                 let center = Vec3::new(x as f32, 0.0, z as f32);
                 if cell == b'+' {
                     ferns.push(center + Vec3::new(0.32, 0.15, -0.32));
+                } else if cell == b'E' {
+                    gate = Some(center + Vec3::Y * 0.5);
                 }
                 surfaces.push((
                     Transform3d {
@@ -334,7 +356,11 @@ impl Tiles {
                 }
             }
         }
-        Ok((StaticBatch3d::new(panel, &surfaces)?, ferns))
+        Ok(Layout {
+            surfaces: StaticBatch3d::new(panel, &surfaces)?,
+            ferns,
+            gate: gate.expect("vault map has an exit"),
+        })
     }
 }
 
@@ -364,7 +390,7 @@ fn main() -> Result<()> {
     let uvs = [[Vec2::ZERO, Vec2::Y, corner], [Vec2::ZERO, corner, Vec2::X]];
     let panel = UvMesh3d::new(&quad, &uvs)?;
     let tiles = Tiles::new()?;
-    let (surfaces, ferns) = tiles.layout(&panel)?;
+    let layout = tiles.layout(&panel)?;
     let sky: Vec<_> = (0..HEIGHT / 2)
         .map(|y| {
             Color::rgb8(44, 28, 98).lerp(Color::rgb8(255, 135, 119), y as f32 / (HEIGHT / 2) as f32)
@@ -413,10 +439,11 @@ fn main() -> Result<()> {
             .camera(game.player, t * t * (3.0 - 2.0 * t))
             .expect("valid maze pose");
         view.clear();
-        view.draw_static(&surfaces);
-        for &pot in &ferns {
+        view.draw_static(&layout.surfaces);
+        for &pot in &layout.ferns {
             view.draw_billboard(pot, Vec2::new(0.33, 0.3), &tiles.fern);
         }
+        view.add_point_light(layout.gate, 1.35, game.gate_color());
         tiles.draw_suns(&mut view, &game, e.frame() as f32 * 0.08);
         if picked_up {
             tiles.pickup(&mut view, game.player, t);
