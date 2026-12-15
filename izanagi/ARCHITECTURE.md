@@ -129,6 +129,7 @@ src/
 ├── math.rs       # Vec2/Vec3/Mat3/Rect, ops
 ├── collide.rs    # aabb_vs_aabb, swept_aabb, ray
 ├── physics.rs    # Body, Physics, gravity + AABB response
+├── picking.rs    # nearest surface queries on indexed 3D triangles
 ├── softbody.rs   # SoftBody, Muscle, CollisionPlane/Circle/Capsule/Shape, tactile neural surrogate soft-body physics
 ├── ease.rs       # linear/quad/cubic/back/elastic/bounce
 ├── tween.rs      # Tween, Timer

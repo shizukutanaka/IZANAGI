@@ -86,6 +86,7 @@ pub mod ease;
 pub mod error;
 pub mod math;
 pub mod physics;
+pub mod picking;
 pub mod rng;
 pub mod save;
 pub mod scene;

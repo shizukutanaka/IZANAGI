@@ -6,6 +6,35 @@ use izanagi::backend::NullBackend;
 use izanagi::{Color, Engine, Key, Rect, Vec2};
 
 #[test]
+fn mesh_picking_preserves_draw_indices_and_interpolates_vertex_attributes() {
+    use izanagi::{picking::MeshPicker, Vec3};
+
+    let points = [
+        Vec3::ZERO,
+        Vec3::X,
+        Vec3::Y,
+        Vec3::Z,
+        Vec3::X + Vec3::Z,
+        Vec3::Y + Vec3::Z,
+    ];
+    let faces = [[0, 1, 2], [3, 4, 5]];
+    let picker = MeshPicker::new(&points, &faces).unwrap();
+    let origin = Vec3::new(0.25, 0.5, 3.0);
+    let motion = -Vec3::Z * 2.0;
+    assert!(picker.cast(origin, motion, 0.99).is_none());
+    let hit = picker.cast(origin, motion, 1.0).unwrap();
+    assert_eq!(hit.triangle, 1);
+    assert_eq!(hit.t, 1.0);
+    assert_eq!(hit.normal, Vec3::Z);
+    assert_eq!(hit.position, origin + motion);
+    let [a, b, c] = faces[hit.triangle].map(|i| points[i]);
+    let [u, v, w] = hit.barycentric;
+    assert_eq!(a * u + b * v + c * w, hit.position);
+    let uv = Vec2::ZERO * u + Vec2::X * v + Vec2::Y * w;
+    assert_eq!(uv, Vec2::new(0.25, 0.5));
+}
+
+#[test]
 fn full_game_loop_runs_for_n_frames() {
     let backend = Box::new(NullBackend::new().with_frames(100));
     let mut frames_seen = 0u64;
