@@ -234,6 +234,55 @@ impl<'a> UvMesh3d<'a> {
     }
 }
 
+/// Fixed placements of a textured mesh, ready for [Render3d::draw_static].
+/// Stores one world-space position per vertex per instance. Mesh indices,
+/// UVs and textures are shared. Rebuild when the placements change.
+pub struct StaticBatch3d<'a> {
+    layout: &'a UvMesh3d<'a>,
+    positions: Vec<Vec3>,
+    textures: Vec<&'a Texture3d>,
+}
+
+impl<'a> StaticBatch3d<'a> {
+    /// Apply the transforms once, retaining input order for depth ties.
+    /// Fails if the storage cannot be reserved or a vertex becomes nonfinite.
+    pub fn new(
+        layout: &'a UvMesh3d<'a>,
+        instances: &[(Transform3d, &'a Texture3d)],
+    ) -> Result<Self> {
+        let oversized = || Error::Config("oversized static batch".into());
+        let vertices = &layout.mesh.vertices;
+        let count = vertices
+            .len()
+            .checked_mul(instances.len())
+            .ok_or_else(oversized)?;
+        let mut positions = Vec::new();
+        let mut textures = Vec::new();
+        positions
+            .try_reserve_exact(count)
+            .map_err(|_| oversized())?;
+        textures
+            .try_reserve_exact(instances.len())
+            .map_err(|_| oversized())?;
+        for &(instance, texture) in instances {
+            let transform = instance.transform();
+            for &vertex in vertices {
+                let position = transform(vertex);
+                if !finite(position) {
+                    return Err(Error::Config("nonfinite static vertex".into()));
+                }
+                positions.push(position);
+            }
+            textures.push(texture);
+        }
+        Ok(Self {
+            layout,
+            positions,
+            textures,
+        })
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Corner {
     position: Vec3,
@@ -294,7 +343,8 @@ impl Render3d {
     /// Rasterize both sides of each face. Color is treated as opaque.
     /// The nearest surface wins, with the first draw winning exact ties.
     pub fn draw_mesh(&mut self, mesh: &Mesh3d, instance: Transform3d, color: Color) {
-        self.draw_faces(mesh, instance, |view, _, positions, light| {
+        let vertices = mesh.vertices.iter().copied().map(instance.transform());
+        self.draw_faces(mesh, vertices, |view, _, positions, light| {
             let face = (color * light).with_alpha(1.0);
             view.clip_triangle(positions, [Vec2::ZERO; 3], |_| face);
         });
@@ -309,7 +359,30 @@ impl Render3d {
         instance: Transform3d,
         texture: &Texture3d,
     ) {
-        self.draw_faces(mesh.mesh, instance, |view, index, positions, light| {
+        let vertices = mesh.mesh.vertices.iter().copied().map(instance.transform());
+        self.draw_textured_vertices(mesh, vertices, texture);
+    }
+
+    /// Draw fixed instances in order with the current camera and lighting.
+    /// Depth and cutouts behave as in [Self::draw_textured].
+    pub fn draw_static(&mut self, batch: &StaticBatch3d<'_>) {
+        let stride = batch.layout.mesh.vertices.len();
+        if stride == 0 {
+            return;
+        }
+        let instances = batch.positions.chunks_exact(stride);
+        for (vertices, texture) in instances.zip(&batch.textures) {
+            self.draw_textured_vertices(batch.layout, vertices.iter().copied(), texture);
+        }
+    }
+
+    fn draw_textured_vertices(
+        &mut self,
+        mesh: &UvMesh3d<'_>,
+        vertices: impl Iterator<Item = Vec3>,
+        texture: &Texture3d,
+    ) {
+        self.draw_faces(mesh.mesh, vertices, |view, index, positions, light| {
             let tint = Color::rgba(light, light, light, 1.0);
             view.clip_triangle(positions, mesh.uvs[index], |uv| texture.sample(uv) * tint);
         });
@@ -367,20 +440,19 @@ impl Render3d {
     fn draw_faces(
         &mut self,
         mesh: &Mesh3d,
-        instance: Transform3d,
+        vertices: impl Iterator<Item = Vec3>,
         mut draw: impl FnMut(&mut Self, usize, [Vec3; 3], f32),
     ) {
         let camera = self.camera;
-        let transform = instance.transform();
         self.view.clear();
-        self.view.extend(
-            mesh.vertices
-                .iter()
-                .map(|&p| camera.view_vector(transform(p) - camera.eye)),
-        );
+        self.view
+            .extend(vertices.map(|p| camera.view_vector(p - camera.eye)));
         let light = camera.view_vector(self.light_direction.normalize());
         for (index, &[i, j, k]) in mesh.triangles.iter().enumerate() {
             let [a, b, c] = [self.view[i], self.view[j], self.view[k]];
+            if a.z < camera.near && b.z < camera.near && c.z < camera.near {
+                continue;
+            }
             if !finite(a) || !finite(b) || !finite(c) {
                 continue;
             }
@@ -588,6 +660,20 @@ mod tests {
         let texture = Texture3d::new(2, 1, vec![[255; 3], [0; 3]]).unwrap();
         assert_eq!(texture.sample(Vec2::new(-1.0, 0.0)), Color::WHITE);
         assert_eq!(texture.sample(Vec2::new(2.0, 1.0)), Color::BLACK);
+    }
+
+    #[test]
+    fn static_batch_handles_empty_geometry_and_no_instances() {
+        let mut view = Render3d::new(4, 4, camera()).unwrap();
+        let texture = Texture3d::new(1, 1, vec![[255; 3]]).unwrap();
+        let empty = Mesh3d::new(vec![], vec![]).unwrap();
+        let layout = UvMesh3d::new(&empty, &[]).unwrap();
+        let batch = StaticBatch3d::new(&layout, &[(Transform3d::default(), &texture)]).unwrap();
+        view.draw_static(&batch);
+        let mesh = triangle([Vec3::ZERO, Vec3::X, Vec3::Y]);
+        let layout = UvMesh3d::new(&mesh, &[[Vec2::ZERO; 3]]).unwrap();
+        view.draw_static(&StaticBatch3d::new(&layout, &[]).unwrap());
+        assert!(view.pixels().iter().all(|&p| p == Color::CLEAR));
     }
 
     #[test]

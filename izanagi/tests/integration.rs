@@ -6,6 +6,47 @@ use izanagi::backend::NullBackend;
 use izanagi::{Color, Engine, Key, Rect, Vec2};
 
 #[test]
+fn static_placements_preserve_texture_order_and_follow_the_view() {
+    use izanagi::render3d::{StaticBatch3d, Texture3d, UvMesh3d};
+    use izanagi::{Camera3d, Mesh3d, Render3d, Transform3d, Vec3};
+
+    let mesh = Mesh3d::new(vec![-Vec3::X, Vec3::X, Vec3::Y], vec![[0, 1, 2]]).unwrap();
+    let layout = UvMesh3d::new(&mesh, &[[Vec2::ZERO, Vec2::X, Vec2::Y]]).unwrap();
+    let cutout = Texture3d::from_rgba_cutout(2, 1, vec![[0; 4], [255, 0, 0, 255]]).unwrap();
+    let white = Texture3d::new(1, 1, vec![[255; 3]]).unwrap();
+    let pose = Transform3d {
+        translation: -Vec3::Y * 0.4,
+        rotation: Vec3::Y * 0.6,
+        scale: Vec3::new(1.5, 1.0, 1.0),
+    };
+    let instances = [
+        (pose, &cutout),
+        (pose, &white),
+        (Transform3d::default(), &white),
+    ];
+    let batch = StaticBatch3d::new(&layout, &instances).unwrap();
+    let mut previous = Vec::new();
+    for z in [3.0, 1.0, 0.6] {
+        let camera = Camera3d::look_at(Vec3::Z * z, Vec3::ZERO, Vec3::Y, 1.2, 0.5).unwrap();
+        let mut view = Render3d::new(64, 48, camera).unwrap();
+        view.light_direction = Vec3::new(1.0, 0.0, z);
+        for (transform, texture) in instances {
+            view.draw_textured(&layout, transform, texture);
+        }
+        assert_ne!(view.pixels(), previous);
+        previous = view.pixels().to_vec();
+        view.clear();
+        view.draw_static(&batch);
+        assert_eq!(view.pixels(), previous);
+    }
+    let invalid = Transform3d {
+        scale: Vec3::X * f32::INFINITY,
+        ..pose
+    };
+    assert!(StaticBatch3d::new(&layout, &[(invalid, &white)]).is_err());
+}
+
+#[test]
 fn billboard_and_mesh_cutouts_share_depth_in_either_order() {
     use izanagi::render3d::{Texture3d, UvMesh3d};
     use izanagi::{Camera3d, Mesh3d, Render3d, Transform3d, Vec3};
