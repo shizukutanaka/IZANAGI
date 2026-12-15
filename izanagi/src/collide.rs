@@ -1,9 +1,9 @@
-//! 2D collision detection.
+//! 2D and 3D collision detection.
 //!
 //! AABB-vs-AABB, swept AABB, circle, ray. Returns hit info, never panics.
-//! All shapes use [`crate::Vec2`] and [`crate::Rect`] from [`crate::math`].
+//! For 3D movement, [`Aabb3d`] sweeps and slides against static boxes.
 
-use crate::math::{Rect, Vec2};
+use crate::math::{Rect, Vec2, Vec3};
 
 /// Result of a swept collision.
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -126,9 +126,313 @@ pub fn ray_vs_aabb(origin: Vec2, dir: Vec2, b: &Rect) -> Option<f32> {
     }
 }
 
+/// World-space axis-aligned box. Each minimum must be strictly less than
+/// its maximum. Invalid or non-finite boxes do not collide.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Aabb3d {
+    /// Minimum coordinates on each axis.
+    pub min: Vec3,
+    /// Maximum coordinates on each axis.
+    pub max: Vec3,
+}
+
+/// First contact along a 3D displacement.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Hit3d {
+    /// Fraction of the requested displacement in [0, 1].
+    pub t: f32,
+    /// Outward unit normal of the obstacle face.
+    pub normal: Vec3,
+}
+
+// Keep the unrounded time for comparing hits and the exact face coordinate
+// for snapping. Advancing by a rounded fraction can leave a gap or penetrate.
+struct Contact {
+    time: f64,
+    entering_axes: usize,
+    axis: usize,
+    plane: f32,
+}
+
+impl Contact {
+    fn priority(&self) -> (f64, usize, usize) {
+        // Prefer a face to a simultaneous edge or corner. On tiled floors
+        // this locks the vertical axis before testing the next tile again.
+        (self.time, self.entering_axes, self.axis)
+    }
+}
+
+type Bounds = [[f32; 2]; 3];
+
+fn valid(bounds: Bounds) -> bool {
+    bounds
+        .iter()
+        .all(|&[lo, hi]| lo.is_finite() && hi.is_finite() && lo < hi)
+}
+
+fn contact(moving: Bounds, motion: [f32; 3], obstacle: Bounds) -> Option<Contact> {
+    if !valid(obstacle) {
+        return None;
+    }
+    let mut entry = f64::NEG_INFINITY;
+    let mut exit = f64::INFINITY;
+    let mut entering_axes = 0;
+    let mut hit_axis = 0;
+    let mut plane = 0.0;
+    for axis in 0..3 {
+        let [lo, hi] = moving[axis];
+        let [min, max] = obstacle[axis];
+        let delta = f64::from(motion[axis]);
+        if delta == 0.0 {
+            if hi <= min || lo >= max {
+                return None;
+            }
+            continue;
+        }
+        let start = (f64::from(min) - f64::from(hi)) / delta;
+        let end = (f64::from(max) - f64::from(lo)) / delta;
+        let enter = start.min(end);
+        if enter > entry {
+            entry = enter;
+            entering_axes = 1;
+            hit_axis = axis;
+            plane = if delta > 0.0 { min } else { max };
+        } else if enter == entry {
+            entering_axes += 1;
+        }
+        exit = exit.min(start.max(end));
+    }
+    // An instantaneous graze has no interval of penetration.
+    if !(0.0..=1.0).contains(&entry) || entry >= exit {
+        return None;
+    }
+    Some(Contact {
+        time: entry,
+        entering_axes,
+        axis: hit_axis,
+        plane,
+    })
+}
+
+impl Aabb3d {
+    fn bounds(self) -> Bounds {
+        [
+            [self.min.x, self.max.x],
+            [self.min.y, self.max.y],
+            [self.min.z, self.max.z],
+        ]
+    }
+
+    /// Strict overlap. Touching faces, edges and corners are disjoint.
+    pub fn overlaps(&self, other: &Self) -> bool {
+        let a = self.bounds();
+        let b = other.bounds();
+        valid(a) && valid(b) && (0..3).all(|i| a[i][0] < b[i][1] && b[i][0] < a[i][1])
+    }
+
+    /// Sweep by a finite displacement against one static box. A touch counts
+    /// only when moving inward. Initial overlaps and grazing contacts are
+    /// ignored. Simultaneous face hits prefer X, then Y, then Z.
+    pub fn sweep(&self, motion: Vec3, obstacle: &Self) -> Option<Hit3d> {
+        let motion = [motion.x, motion.y, motion.z];
+        if !valid(self.bounds()) || !motion.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let hit = contact(self.bounds(), motion, obstacle.bounds())?;
+        let axis = [Vec3::X, Vec3::Y, Vec3::Z][hit.axis];
+        Some(Hit3d {
+            t: hit.time as f32,
+            normal: axis * -motion[hit.axis].signum(),
+        })
+    }
+
+    /// Move through a static level, stopping only the components blocked by
+    /// a surface. Returns the signed normal on each blocked axis, e.g. +Y
+    /// when landing on a floor. Start outside the obstacles. Invalid motion
+    /// or a result unrepresentable as a finite box leaves the box in place.
+    ///
+    /// ```
+    /// use izanagi::{collide::Aabb3d, Vec3};
+    /// let mut player = Aabb3d { min: Vec3::ZERO, max: Vec3::new(1.0, 2.0, 1.0) };
+    /// let wall = Aabb3d { min: Vec3::new(3.0, 0.0, -5.0), max: Vec3::new(3.1, 4.0, 5.0) };
+    /// let blocked = player.move_and_slide(Vec3::new(10.0, 0.0, 2.0), &[wall]);
+    /// assert_eq!(blocked, -Vec3::X);
+    /// assert_eq!(player.min, Vec3::new(2.0, 0.0, 2.0));
+    /// ```
+    pub fn move_and_slide(&mut self, motion: Vec3, obstacles: &[Self]) -> Vec3 {
+        let mut bounds = self.bounds();
+        let mut delta = [motion.x, motion.y, motion.z];
+        if !valid(bounds) || !delta.iter().all(|v| v.is_finite()) {
+            return Vec3::ZERO;
+        }
+        let mut blocked = [0.0; 3];
+        let mut elapsed = 0.0;
+        // Each contact locks one axis. Free axes keep their original path
+        // and time scale, so a second contact at the same instant stays exact.
+        for _ in 0..3 {
+            let mut nearest: Option<Contact> = None;
+            for obstacle in obstacles {
+                let Some(hit) = contact(bounds, delta, obstacle.bounds()) else {
+                    continue;
+                };
+                if hit.time < elapsed {
+                    continue;
+                }
+                if let Some(best) = &nearest {
+                    if best.priority() <= hit.priority() {
+                        continue;
+                    }
+                }
+                nearest = Some(hit);
+            }
+            let Some(hit) = nearest else { break };
+            let i = hit.axis;
+            let extent = bounds[i][1] - bounds[i][0];
+            bounds[i] = if delta[i] > 0.0 {
+                [hit.plane - extent, hit.plane]
+            } else {
+                [hit.plane, hit.plane + extent]
+            };
+            blocked[i] = -delta[i].signum();
+            delta[i] = 0.0;
+            elapsed = hit.time;
+        }
+        for i in 0..3 {
+            bounds[i][0] += delta[i];
+            bounds[i][1] += delta[i];
+        }
+        if !valid(bounds) {
+            return Vec3::ZERO;
+        }
+        let [[x0, x1], [y0, y1], [z0, z1]] = bounds;
+        self.min = Vec3::new(x0, y0, z0);
+        self.max = Vec3::new(x1, y1, z1);
+        Vec3::new(blocked[0], blocked[1], blocked[2])
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn unit_box(min: Vec3) -> Aabb3d {
+        Aabb3d {
+            min,
+            max: min + Vec3::new(1.0, 1.0, 1.0),
+        }
+    }
+
+    #[test]
+    fn sweep_3d_hits_from_both_sides_on_every_axis() {
+        let player = unit_box(Vec3::ZERO);
+        for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
+            let obstacle = unit_box(axis * 101.0);
+            let motion = axis * 10000.0;
+            let hit = player.sweep(motion, &obstacle).unwrap();
+            assert_eq!(
+                hit,
+                Hit3d {
+                    t: 0.01,
+                    normal: -axis
+                }
+            );
+            let reverse = obstacle.sweep(-motion, &player).unwrap();
+            assert_eq!(
+                reverse,
+                Hit3d {
+                    t: hit.t,
+                    normal: axis
+                }
+            );
+            assert_eq!(player.sweep(axis * 100.0, &obstacle).unwrap().t, 1.0);
+            assert!(player.sweep(axis * 99.0, &obstacle).is_none());
+        }
+    }
+
+    #[test]
+    fn sweep_3d_rejects_grazes_and_initial_penetration() {
+        let player = unit_box(Vec3::ZERO);
+        let wall = unit_box(Vec3::X);
+        assert!(!player.overlaps(&wall));
+        assert_eq!(player.sweep(Vec3::X, &wall).unwrap().t, 0.0);
+        for motion in [Vec3::ZERO, -Vec3::X, Vec3::Z] {
+            assert!(player.sweep(motion, &wall).is_none());
+        }
+        let inside = unit_box(Vec3::X * 0.5);
+        assert!(player.overlaps(&inside));
+        assert!(player.sweep(Vec3::X, &inside).is_none());
+        // At t=0.5 X just enters while Z just exits.
+        let diagonal = Vec3::new(2.0, 0.0, 2.0);
+        assert!(player.sweep(diagonal, &unit_box(Vec3::X * 2.0)).is_none());
+        let corner = player.sweep(diagonal, &unit_box(diagonal)).unwrap();
+        assert_eq!(corner.normal, -Vec3::X);
+    }
+
+    #[test]
+    fn slide_does_not_replay_a_path_before_the_first_hit() {
+        let mut player = unit_box(Vec3::ZERO);
+        let wall = Aabb3d {
+            min: Vec3::new(5.0, 0.0, -1.0),
+            max: Vec3::new(6.0, 1.0, 12.0),
+        };
+        // These lie along the wall. The first is already behind the player
+        // when the diagonal path reaches the wall at (4, 0, 4).
+        let behind = unit_box(Vec3::new(4.0, 0.0, 1.0));
+        let ahead = unit_box(Vec3::new(4.0, 0.0, 8.0));
+        let blocked = player.move_and_slide(Vec3::new(10.0, 0.0, 10.0), &[behind, ahead, wall]);
+        assert_eq!(blocked, -Vec3::X - Vec3::Z);
+        assert_eq!(player, unit_box(Vec3::new(4.0, 0.0, 7.0)));
+    }
+
+    #[test]
+    fn sliding_does_not_catch_on_the_edge_of_an_adjacent_floor_tile() {
+        let left = unit_box(-Vec3::Y);
+        let right = unit_box(Vec3::X - Vec3::Y);
+        for tiles in [[left, right], [right, left]] {
+            let mut player = unit_box(Vec3::ZERO);
+            let blocked = player.move_and_slide(Vec3::X - Vec3::Y, &tiles);
+            assert_eq!(blocked, Vec3::Y);
+            assert_eq!(player, unit_box(Vec3::X));
+        }
+    }
+
+    #[test]
+    fn simultaneous_three_face_stop_is_independent_of_obstacle_order() {
+        let x = Aabb3d {
+            min: Vec3::new(3.0, -5.0, -5.0),
+            max: Vec3::new(3.01, 5.0, 5.0),
+        };
+        let y = Aabb3d {
+            min: Vec3::new(-5.0, -3.0, -5.0),
+            max: Vec3::new(5.0, -2.0, 5.0),
+        };
+        let z = Aabb3d {
+            min: Vec3::new(-5.0, -5.0, 3.0),
+            max: Vec3::new(5.0, 5.0, 4.0),
+        };
+        for level in [[x, y, z], [z, y, x], [y, x, z]] {
+            let mut player = unit_box(Vec3::ZERO);
+            let blocked = player.move_and_slide(Vec3::new(9.0, -9.0, 9.0), &level);
+            assert_eq!(blocked, Vec3::new(-1.0, 1.0, -1.0));
+            assert_eq!(player, unit_box(Vec3::new(2.0, -2.0, 2.0)));
+            assert!(level.iter().all(|wall| !player.overlaps(wall)));
+        }
+    }
+
+    #[test]
+    fn malformed_boxes_and_nonfinite_motion_cannot_corrupt_position() {
+        let mut player = unit_box(Vec3::ZERO);
+        let invalid = Aabb3d {
+            min: Vec3::ZERO,
+            max: Vec3::X,
+        };
+        assert!(!player.overlaps(&invalid));
+        assert!(player.sweep(Vec3::X, &invalid).is_none());
+        for n in [f32::NAN, f32::INFINITY, f32::MAX] {
+            assert_eq!(player.move_and_slide(Vec3::new(n, 0.0, 0.0), &[]), Vec3::ZERO);
+            assert_eq!(player, unit_box(Vec3::ZERO));
+        }
+    }
 
     #[test]
     fn aabb_overlap_basic() {

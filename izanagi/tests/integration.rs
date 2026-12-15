@@ -374,3 +374,33 @@ fn physics_composes_with_time_and_the_ecs_mirror_pattern() {
     );
     assert!(!physics.body(id).unwrap().grounded);
 }
+
+#[test]
+fn player_lands_then_slides_across_a_platform_seam() {
+    use izanagi::{collide::Aabb3d, Vec3};
+
+    let mut player = Aabb3d {
+        min: Vec3::Y,
+        max: Vec3::new(1.0, 3.0, 1.0),
+    };
+    let floor = [
+        Aabb3d {
+            min: Vec3::new(-2.0, -0.01, -2.0),
+            max: Vec3::new(2.0, 0.0, 2.0),
+        },
+        Aabb3d {
+            min: Vec3::new(-2.0, -0.01, 2.0),
+            max: Vec3::new(2.0, 0.0, 10.0),
+        },
+    ];
+    Engine::with_backend(Box::new(NullBackend::new().with_frames(4)))
+        .run(|e| {
+            let motion = Vec3::new(0.0, -600.0, 60.0) * e.time.dt();
+            let blocked = player.move_and_slide(motion, &floor);
+            assert_eq!(blocked, Vec3::Y);
+            assert_eq!(player.min.y, 0.0);
+            assert!(!floor.iter().any(|platform| player.overlaps(platform)));
+        })
+        .unwrap();
+    assert_eq!(player.min, Vec3::Z * 4.0);
+}
