@@ -27,10 +27,12 @@ downstream of it and usually tells you nothing new.
 
 ## The tick is known. Which part of the state is wrong?
 
-Hash each subsystem under a stable label with `world_hash::LabeledDigest`
-and compare the labeled traces with `replay::first_divergence_labeled`. The
+Hash each subsystem under a stable label with `world_hash::LabeledDigest`:
+`replay::record_trace_labeled` records those subsystem hashes every tick, and
+`replay::check_trace_labeled` re-runs the inputs against them. On failure the
 result names the tick **and** the first subsystem that differs (for example
-`enemies`), instead of one opaque `u64`.
+`enemies`), instead of one opaque `u64`. Already-recorded labeled traces can
+be compared directly with `replay::first_divergence_labeled`.
 
 ## How do I make a desync reproducible for someone else?
 
