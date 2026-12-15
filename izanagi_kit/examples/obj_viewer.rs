@@ -142,7 +142,10 @@ impl Frame {
 
     fn fill(&mut self, vertices: [Projected; 3], color: Color, mode: Mode) {
         let [a, b, c] = vertices.map(|p| p.xy);
-        let area = orient(a, b, c);
+        // Fitted radius <= 1, maximum zoom 4x. Projected edge deltas
+        // stay below 3000 subpixels, so even a full-range UV times a
+        // barycentric weight fits comfortably in i64.
+        let area = orient(a, b, c) as i64;
         if area == 0 {
             return;
         }
@@ -160,24 +163,37 @@ impl Frame {
             let dot = v.normal.unwrap_or(normal).dot(light).clamp01();
             90 + dot.mul(Fixed::from_int(165)).to_int_round()
         });
-        for y in bounds(a.1, b.1, c.1, H) {
-            for x in bounds(a.0, b.0, c.0, W) {
-                let sample = (x * SUB + SUB / 2, y * SUB + SUB / 2);
-                let weights = [
-                    orient(b, c, sample),
-                    orient(c, a, sample),
-                    orient(a, b, sample),
-                ];
-                if weights.iter().any(|w| w * area < 0) {
+        let xs = bounds(a.0, b.0, c.0, W);
+        let ys = bounds(a.1, b.1, c.1, H);
+        if xs.is_empty() || ys.is_empty() {
+            return;
+        }
+        // Edge functions are affine. Evaluate once at the first pixel
+        // center, then step by exact differences across rows and columns.
+        let sample = (xs.start() * SUB + SUB / 2, ys.start() * SUB + SUB / 2);
+        let edges = [(b, c), (c, a), (a, b)];
+        let sign = area.signum();
+        let area = area.abs();
+        let mut row = edges.map(|(p, q)| orient(p, q, sample) as i64 * sign);
+        let dx = edges.map(|(p, q)| i64::from((p.1 - q.1) * SUB) * sign);
+        let dy = edges.map(|(p, q)| i64::from((q.0 - p.0) * SUB) * sign);
+        for y in ys {
+            let mut current = row;
+            for x in xs.clone() {
+                let weights = current;
+                for i in 0..3 {
+                    current[i] += dx[i];
+                }
+                if weights.iter().any(|&w| w < 0) {
                     continue;
                 }
                 // Orthographic projection makes depth, lighting and UVs
                 // linear in the same screen-space barycentric coordinates.
                 let interpolate = |values: [i32; 3]| {
-                    let sum: i128 = weights
+                    let sum: i64 = weights
                         .iter()
                         .zip(values)
-                        .map(|(w, v)| w * i128::from(v))
+                        .map(|(w, v)| w * i64::from(v))
                         .sum();
                     (sum / area) as i32
                 };
@@ -205,6 +221,9 @@ impl Frame {
                     let channel = |v: u8| (i32::from(v) * shade / 255) as u8;
                     Color::rgb(channel(color.r), channel(color.g), channel(color.b))
                 };
+            }
+            for i in 0..3 {
+                row[i] += dy[i];
             }
         }
     }

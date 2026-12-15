@@ -136,6 +136,23 @@ impl Obj {
             let p = self.v[index as usize];
             outline.push((p[u].raw(), p[v].raw()));
         }
+        // Try the same diagonals as ear_clip, in the same order. Two
+        // nonzero triangles of equal winding have their opposite corners
+        // strictly on different sides of the diagonal, so the quad is
+        // simple. This also handles a concavity or a collinear corner.
+        if let &[a, b, c, d] = outline.as_slice() {
+            let same_turn = |x: i128, y: i128| x != 0 && x.signum() == y.signum();
+            if same_turn(poly::orient(d, a, b), poly::orient(b, c, d)) {
+                emit([face[3], face[0], face[1]]);
+                emit([face[1], face[2], face[3]]);
+            } else if same_turn(poly::orient(a, b, c), poly::orient(a, c, d)) {
+                emit([face[0], face[1], face[2]]);
+                emit([face[0], face[2], face[3]]);
+            } else {
+                return Err("face has overlapping vertices or intersecting edges");
+            }
+            return Ok(());
+        }
         if !simple_outline(outline) {
             return Err("face has overlapping vertices or intersecting edges");
         }
@@ -256,6 +273,11 @@ fn num(s: &str) -> Option<Fixed> {
         saw = true;
         i += 1;
     }
+    // Integer coordinates don't need decimal scaling or wide division.
+    if saw && i == b.len() {
+        let whole = i32::try_from(if neg { -ip } else { ip }).ok()?;
+        return Some(Fixed::from_raw(whole.checked_mul(Fixed::ONE.raw())?));
+    }
     let mut fn_: i64 = 0;
     let mut fd: i64 = 1;
     if i < b.len() && b[i] == b'.' {
@@ -358,7 +380,7 @@ fn idx(s: &str, count: usize) -> Option<u32> {
 /// and validation of face geometry.
 pub fn parse(src: &str) -> Option<Obj> {
     read(src, |model, face, _| {
-        model.f.push(face);
+        model.f.push(std::mem::take(face));
         Ok(())
     })
     .ok()
@@ -381,14 +403,20 @@ pub fn parse(src: &str) -> Option<Obj> {
 /// ```
 pub fn load_mesh(src: &str) -> Result<IndexedMesh, ObjError> {
     let mut mesh = IndexedMesh::default();
-    let mut indices = BTreeMap::new();
+    // Most positions have just one UV/normal pair. Look it up directly
+    // and keep a separate ordered map only for additional seam vertices.
+    // Allocate the table in small blocks so an OBJ referencing a handful
+    // of distant positions doesn't allocate an entry for every unused one.
+    const BLOCK: usize = 128;
+    let mut primary = Vec::new();
+    let mut seams = BTreeMap::new();
     let mut outline = Vec::new();
     read(src, |model, face, material| {
         let start = mesh.triangles.len();
-        model.emit_face(&face, &mut outline, |triangle| {
-            let corners = triangle.map(|corner| {
-                *indices.entry(corner).or_insert_with(|| {
-                    let (v, vt, vn) = corner;
+        primary.resize_with(model.v.len().div_ceil(BLOCK), || None);
+        model.emit_face(face, &mut outline, |triangle| {
+            let corners = triangle.map(|(v, vt, vn)| {
+                let mut insert = || {
                     let index = mesh.vertices.len();
                     mesh.vertices.push(MeshVertex {
                         position: model.v[v as usize],
@@ -396,7 +424,15 @@ pub fn load_mesh(src: &str) -> Result<IndexedMesh, ObjError> {
                         normal: vn.map(|i| model.vn[i as usize]),
                     });
                     index
-                })
+                };
+                let block =
+                    primary[v as usize / BLOCK].get_or_insert_with(|| Box::new([None; BLOCK]));
+                let entry = block[v as usize % BLOCK].get_or_insert_with(|| (vt, vn, insert()));
+                if (entry.0, entry.1) == (vt, vn) {
+                    entry.2
+                } else {
+                    *seams.entry((v, vt, vn)).or_insert_with(insert)
+                }
             });
             mesh.triangles.push(corners);
         })?;
@@ -417,10 +453,11 @@ pub fn load_mesh(src: &str) -> Result<IndexedMesh, ObjError> {
 // on its source line, without retaining another copy of all polygons.
 fn read(
     src: &str,
-    mut on_face: impl FnMut(&mut Obj, Vec<FaceVertex>, Option<&str>) -> Result<(), &'static str>,
+    mut on_face: impl FnMut(&mut Obj, &mut Vec<FaceVertex>, Option<&str>) -> Result<(), &'static str>,
 ) -> Result<Obj, ObjError> {
     let mut o = Obj::default();
     let mut material = None;
+    let mut face = Vec::new();
     for (i, raw) in src.trim_start_matches('\u{feff}').lines().enumerate() {
         let error = |message| ObjError {
             line: i + 1,
@@ -439,7 +476,7 @@ fn read(
             "vt" => o.vt.push([coord()?, coord()?]),
             "vn" => o.vn.push([coord()?, coord()?, coord()?]),
             "f" => {
-                let mut face = Vec::new();
+                face.clear();
                 for tok in it {
                     face.push(
                         face_vertex(tok, o.v.len(), o.vt.len(), o.vn.len())
@@ -449,7 +486,7 @@ fn read(
                 if face.len() < 3 {
                     return Err(error("face needs at least three corners"));
                 }
-                on_face(&mut o, face, material).map_err(error)?;
+                on_face(&mut o, &mut face, material).map_err(error)?;
             }
             "usemtl" => {
                 let name = line[kw.len()..].trim();
@@ -465,6 +502,49 @@ fn read(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quad_fast_path_matches_general_clipping_including_invalid_rings() {
+        let mut model = Obj::default();
+        model.f.push((0..4).map(|i| (i, None, None)).collect());
+        // All four-corner walks on a 3x3 grid, including both windings,
+        // reflex vertices, bow ties, repeated points and flat angles.
+        for mut code in 0..9usize.pow(4) {
+            let points = [(); 4].map(|_| {
+                let index = code % 9;
+                code /= 9;
+                ((index % 3) as i32, (index / 3) as i32)
+            });
+            model.v = points
+                .map(|(x, y)| [Fixed::from_raw(x), Fixed::from_raw(y), Fixed::ZERO])
+                .to_vec();
+            let expected = if simple_outline(&points) {
+                poly::ear_clip(&points).map(|tris| {
+                    tris.into_iter()
+                        .map(|(a, b, c)| [a, b, c])
+                        .collect::<Vec<_>>()
+                })
+            } else {
+                None
+            };
+            let actual = model.triangulate().map(|tris| {
+                tris.into_iter()
+                    .map(|tri| tri.map(|v| v.0 as usize))
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(actual, expected, "{points:?}");
+        }
+    }
+
+    #[test]
+    fn interleaved_positions_and_sparse_references_reuse_the_same_indices() {
+        let mut src = String::from("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n");
+        src.push_str(&"v 0 0 0\n".repeat(512));
+        src.push_str("v 0 0 1\nf 1 -1 2\nf 1 2 3\n");
+        let mesh = load_mesh(&src).unwrap();
+        assert_eq!(mesh.vertices.len(), 4);
+        assert_eq!(mesh.triangles, [[0, 1, 2], [0, 3, 1], [0, 1, 2]]);
+    }
 
     #[test]
     fn mesh_reuses_corners_but_splits_uv_and_normal_seams() {

@@ -7935,3 +7935,23 @@ public API pin、両 example の rail 非貫通と再現性。
 draw を消費しないこと、scalar oracle での fitness 改善、evolution 全体の
 独立2実行 bit 一致、空 population 拒否が draw-free、crawler example の
 fitness 改善・床非貫通・policy/body hash 再現、public API pin。
+
+## OBJ の頂点共有と固定小数点ビューアの高速化
+
+`0230b1d` で追加した `obj::load_mesh` と `obj_viewer` を比較の基準にした。
+面順と `usemtl` の範囲を維持し、位置・UV・法線のインデックスがすべて
+一致する頂点を共有する。各位置の最初の組は配列から直接引き、UV や法線が
+異なる追加の組だけを `BTreeMap` に置く。未使用の位置が多い入力を考慮し、
+配列は 128 要素ごとに必要になった時点で確保する。各面の作業領域は再利用する。
+[meshoptimizer の Indexing](https://meshoptimizer.org/#indexing)、
+[Rust の Vec::clear](https://doc.rust-lang.org/stable/std/vec/struct.Vec.html#method.clear)
+
+四角形では耳切り法と同じ順に対角線を試し、両側の三角形が同じ巻き順で
+面積を持つ場合に採用する。3×3 格子の全 6,561 通りで、一般の輪郭検査と
+耳切り法に対して、不正形状の拒否と出力インデックスの順序を照合した。
+
+ビューアは最初の画素中心で三つの辺関数を求め、画素ごと、走査行ごとの
+差分を整数で加算する。座標と UV を固定小数点の両端に取った四角形について、
+水平・垂直各 36 方向、倍率 20%、100%、400%、色と UV の 2 モードで
+計 7,776 フレームを比較し、画素と深度のハッシュが一致した。
+[Fabian Giesen, Optimizing the basic rasterizer](https://fgiesen.wordpress.com/2013/02/10/optimizing-the-basic-rasterizer/)
