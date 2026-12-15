@@ -9,6 +9,9 @@
 //!   sequence (the "replay trace").
 //! - [`check_trace`] re-runs against a recorded trace and reports the **first**
 //!   diverging tick — the starting point for any desync hunt.
+//! - [`record_trace_labeled`] / [`check_trace_labeled`] retain one labeled hash
+//!   per subsystem at every tick, so a mismatch is reported as the first
+//!   diverging subsystem at the first diverging tick.
 //! - [`encode_trace`] / [`decode_trace`] persist a recorded trace — seed,
 //!   per-tick input frames, and expected hashes — as canonical bytes, so a
 //!   run can be stored, diffed, and re-verified by [`check_trace`] in a
@@ -21,7 +24,7 @@
 //! is engine-agnostic. State is hashed via [`DetHash`], so any state built from
 //! the kit's value types is replay-checkable for free.
 
-use crate::world_hash::{hash_state, DetHash, Fnv1a};
+use crate::world_hash::{hash_state, DetHash, Fnv1a, LabeledDigest};
 
 /// Where two replay traces first disagree. `tick` is the 0-based step index;
 /// `expected`/`actual` are the state hashes there (0 if that trace was shorter).
@@ -75,6 +78,56 @@ where
 {
     let actual = record_trace(state, inputs, step);
     first_divergence(expected, &actual)
+}
+
+/// Advance `state` through `inputs` with `step`, recording a labeled,
+/// per-subsystem digest after each tick. `label` is the state's existing
+/// subsystem decomposition expressed as a [`LabeledDigest`] — for example
+/// `positions`, `actors`, `rng` — and must use the same labels in the same
+/// order on every tick.
+///
+/// Each returned digest retains the subsystem hashes; its
+/// [`root`](LabeledDigest::root) is the whole-state checksum for that tick.
+/// This is additive to [`record_trace`]: the plain per-tick `u64` trace and
+/// its meaning are unchanged.
+pub fn record_trace_labeled<S, I, F, L>(
+    state: &mut S,
+    inputs: &[I],
+    mut step: F,
+    mut label: L,
+) -> Vec<LabeledDigest>
+where
+    F: FnMut(&mut S, &I),
+    L: FnMut(&S) -> LabeledDigest,
+{
+    let mut trace = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        step(state, input);
+        trace.push(label(state));
+    }
+    trace
+}
+
+/// Re-run `state` through `inputs`, recording subsystem digests with `label`,
+/// and compare against a previously recorded labeled trace. On mismatch the
+/// error names the first diverging tick **and the first diverging subsystem
+/// within that tick**; a length mismatch counts as a divergence at the first
+/// missing tick.
+pub fn check_trace_labeled<S, I, F, L>(
+    state: &mut S,
+    inputs: &[I],
+    expected: &[LabeledDigest],
+    step: F,
+    label: L,
+) -> Result<(), LabeledDivergence>
+where
+    F: FnMut(&mut S, &I),
+    L: FnMut(&S) -> LabeledDigest,
+{
+    let actual = record_trace_labeled(state, inputs, step, label);
+    let expected_parts: Vec<_> = expected.iter().map(|digest| digest.parts()).collect();
+    let actual_parts: Vec<_> = actual.iter().map(|digest| digest.parts()).collect();
+    first_divergence_labeled(&expected_parts, &actual_parts)
 }
 
 /// Compare two state-hash traces tick by tick. `Ok(())` iff identical (same
@@ -178,9 +231,9 @@ where
 /// says "tick 4207, subsystem `enemies` differs" — the difference between an
 /// afternoon of bisection and a one-line fix.
 ///
-/// A labeled trace is one [`LabeledDigest`](crate::world_hash::LabeledDigest)'s
-/// `parts()` per tick: `&[&[(&'static str, u64)]]`. Build each tick's digest by
-/// hashing your subsystems under stable labels (see `LabeledDigest`).
+/// A labeled trace is one [`LabeledDigest`]'s `parts()` per tick:
+/// `&[&[(&'static str, u64)]]`. Build each tick's digest by hashing your
+/// subsystems under stable labels (see `LabeledDigest`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LabeledDivergence {
     /// 0-based tick where the traces first disagreed.
@@ -210,8 +263,7 @@ impl core::fmt::Display for LabeledDivergence {
 /// subsystem (in order), returning the earliest disagreement.
 ///
 /// Each element of a trace is the `parts()` of that tick's
-/// [`LabeledDigest`](crate::world_hash::LabeledDigest). At each tick the two
-/// part-lists are walked in parallel:
+/// [`LabeledDigest`]. At each tick the two part-lists are walked in parallel:
 /// - a differing hash at the same label ⇒ that subsystem diverged;
 /// - the same position labeled differently ⇒ `"<label-mismatch>"` (the traces
 ///   aren't describing the same set of subsystems — itself a bug);

@@ -137,6 +137,7 @@ ws          = { ws-char } ;                   (* 0 個以上 *)
 
 ## 11.7 `replay` — リプレイ／desync 検出／rollback（実装済）
 - `record_trace(&mut S, inputs, step) -> Vec<u64>`（per-tick state hash 列）、`check_trace(...) -> Result<(),Divergence>`、
+  `record_trace_labeled` / `check_trace_labeled`（`LabeledDigest` による subsystem 別 hash 列。失敗時は `LabeledDivergence` が最初にずれた tick と subsystem を示す）、
   `first_divergence(&[u64],&[u64]) -> Result<(),Divergence>`、`resimulate(&S, inputs, step) -> S`（snapshot を clone して再シミュ＝rollback 基盤）。`Divergence{tick,expected,actual}`。
 - 契約: `S: DetHash`（状態 hash は `hash_state`）。`step` クロージャでエンジン非依存。同一 `(初期状態,inputs)` で trace bit 一致、最初の分岐 tick を特定（G5、desync 二分探索の起点）。
 

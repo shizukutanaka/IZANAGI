@@ -24,8 +24,9 @@
 use izanagi_kit::trace_edit::{self, TraceDiff};
 use izanagi_kit::turn::ACTION_COST;
 use izanagi_kit::{
-    check_trace, decode_trace, encode_trace, first_divergence, hash_state, record_trace,
-    resimulate, DetHash, Fnv1a, ReplayTrace, Scheduler, SplitMix64,
+    check_trace, check_trace_labeled, decode_trace, encode_trace, first_divergence, hash_state,
+    record_trace, record_trace_labeled, resimulate, DetHash, Fnv1a, LabeledDigest, ReplayTrace,
+    Scheduler, SplitMix64,
 };
 
 const SEED: u64 = 0xD4CE_0501;
@@ -127,7 +128,127 @@ fn mixed_inputs(n: usize) -> Vec<TickInput> {
         .collect()
 }
 
+/// The simulation's subsystem decomposition, in the same order as `TickSim`'s
+/// fields. `Scheduler` exposes `det_hash` as an inherent method rather than
+/// the trait, so its bytes are folded here and the finished value is recorded
+/// under the `scheduler` label.
+fn subsystem_digest(sim: &TickSim) -> LabeledDigest {
+    let mut digest = LabeledDigest::new();
+    let mut scheduler = Fnv1a::new();
+    sim.sched.det_hash(&mut scheduler);
+    digest
+        .add_raw("scheduler", scheduler.finish())
+        .add("rng", &sim.rng)
+        .add("score", &sim.score);
+    digest
+}
+
 // ── Tests ─────────────────────────────────────────────────────────────────────
+
+/// Labeled recording keeps the whole-tick checksum available as each digest's
+/// root while retaining the per-subsystem hashes underneath it. A faithful
+/// labeled replay is accepted, and the ordinary unlabeled trace is unchanged.
+#[test]
+fn labeled_trace_records_subsystems_alongside_whole_checksum() {
+    let inputs = mixed_inputs(80);
+    let plain = record_trace(&mut TickSim::new(SEED), &inputs, step);
+    let labeled = record_trace_labeled(&mut TickSim::new(SEED), &inputs, step, subsystem_digest);
+
+    assert_eq!(labeled.len(), plain.len());
+    for digest in &labeled {
+        let labels: Vec<&str> = digest.parts().iter().map(|(label, _)| *label).collect();
+        assert_eq!(labels, ["scheduler", "rng", "score"]);
+    }
+
+    let repeated = record_trace_labeled(&mut TickSim::new(SEED), &inputs, step, subsystem_digest);
+    assert_eq!(
+        labeled, repeated,
+        "labeled traces must replay bit-identically"
+    );
+    let roots: Vec<u64> = labeled.iter().map(LabeledDigest::root).collect();
+    let repeated_roots: Vec<u64> = repeated.iter().map(LabeledDigest::root).collect();
+    assert_eq!(
+        roots, repeated_roots,
+        "whole-state labeled roots must replay"
+    );
+
+    assert_eq!(
+        check_trace_labeled(
+            &mut TickSim::new(SEED),
+            &inputs,
+            &labeled,
+            step,
+            subsystem_digest
+        ),
+        Ok(()),
+        "a faithful labeled replay must be accepted"
+    );
+    assert_eq!(
+        record_trace(&mut TickSim::new(SEED), &inputs, step),
+        plain,
+        "adding labeled recording must not change the existing flat checksum trace"
+    );
+}
+
+/// Fault injection localized to one subsystem: after an otherwise normal tick,
+/// alter only scheduler state. The first report must name exactly that
+/// subsystem and the tick at which it was shifted.
+#[test]
+fn labeled_check_reports_first_shifted_subsystem_and_tick() {
+    const SHIFT_TICK: usize = 17;
+    let inputs: Vec<TickInput> = (0..48).map(|_| TickInput::Tick).collect();
+    let expected = record_trace_labeled(&mut TickSim::new(SEED), &inputs, step, subsystem_digest);
+
+    // Record the faulty run once so the test proves the injected difference is
+    // confined to `scheduler` at the first diverging tick: the tick's RNG draw
+    // and score update have already happened identically before the shift.
+    let mut actual_tick = 0;
+    let actual = record_trace_labeled(
+        &mut TickSim::new(SEED),
+        &inputs,
+        |sim, input| {
+            step(sim, input);
+            if actual_tick == SHIFT_TICK {
+                sim.sched.set_speed(1, ACTION_COST * 7);
+            }
+            actual_tick += 1;
+        },
+        subsystem_digest,
+    );
+    let expected_parts = expected[SHIFT_TICK].parts();
+    let actual_parts = actual[SHIFT_TICK].parts();
+    assert_ne!(expected_parts[0], actual_parts[0], "scheduler must differ");
+    assert_eq!(
+        expected_parts[1], actual_parts[1],
+        "rng must not differ yet"
+    );
+    assert_eq!(
+        expected_parts[2], actual_parts[2],
+        "score must not differ yet"
+    );
+
+    let mut check_tick = 0;
+    let divergence = check_trace_labeled(
+        &mut TickSim::new(SEED),
+        &inputs,
+        &expected,
+        |sim, input| {
+            step(sim, input);
+            if check_tick == SHIFT_TICK {
+                sim.sched.set_speed(1, ACTION_COST * 7);
+            }
+            check_tick += 1;
+        },
+        subsystem_digest,
+    )
+    .expect_err("the scheduler-only shift must be reported");
+
+    assert_eq!(divergence.tick, SHIFT_TICK);
+    assert_eq!(divergence.subsystem, "scheduler");
+    let report = divergence.to_string();
+    assert!(report.contains("tick 17"), "{report}");
+    assert!(report.contains("subsystem 'scheduler'"), "{report}");
+}
 
 /// Claim 1 (basic round-trip): recording and re-running the same seed + inputs
 /// always produces an identical trace.
