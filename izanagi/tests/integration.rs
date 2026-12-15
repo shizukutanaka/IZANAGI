@@ -6,6 +6,37 @@ use izanagi::backend::NullBackend;
 use izanagi::{Color, Engine, Key, Rect, Vec2};
 
 #[test]
+fn textured_mesh_shares_depth_and_lighting_with_solid_faces() {
+    use izanagi::render3d::{Texture3d, UvMesh3d};
+    use izanagi::{Camera3d, Mesh3d, Render3d, Transform3d, Vec3};
+
+    let camera =
+        Camera3d::look_at(Vec3::ZERO, -Vec3::Z, Vec3::Y, std::f32::consts::FRAC_PI_2, 0.1).unwrap();
+    let mut view = Render3d::new(16, 16, camera).unwrap();
+    let mesh = Mesh3d::new(
+        vec![
+            Vec3::new(-1.0, -1.0, -1.0),
+            Vec3::new(9.0, -9.0, -9.0),
+            Vec3::new(-1.0, 1.0, -1.0),
+        ],
+        vec![[0, 1, 2]],
+    )
+    .unwrap();
+    let mapped = UvMesh3d::new(&mesh, &[[Vec2::ZERO, Vec2::X, Vec2::Y]]).unwrap();
+    let texture = Texture3d::new(2, 1, vec![[255, 0, 0], [0, 255, 0]]).unwrap();
+    view.draw_textured(&mapped, Transform3d::default(), &texture);
+    // At x=12.5 the screen weight exceeds 0.5 but perspective u is below 0.5.
+    assert_eq!(view.pixels()[15 * 16 + 12], Color::rgb8(255, 0, 0));
+    assert_eq!(view.pixels()[15 * 16 + 15], Color::rgb8(0, 255, 0));
+    view.draw_mesh(&mesh, Transform3d::default(), Color::WHITE);
+    assert_eq!(view.pixels()[15 * 16 + 12], Color::rgb8(255, 0, 0));
+    view.clear();
+    view.light_direction = -Vec3::Z;
+    view.draw_textured(&mapped, Transform3d::default(), &texture);
+    assert_eq!(view.pixels()[15 * 16 + 12], Color::rgba(0.3, 0.0, 0.0, 1.0));
+}
+
+#[test]
 fn mesh_runs_compose_with_the_engine_draw_list() {
     use izanagi::{Camera3d, Draw, Mesh3d, Render3d, Transform3d, Vec3};
 

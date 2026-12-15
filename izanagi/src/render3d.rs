@@ -5,7 +5,7 @@
 //! before drawing the HUD. Coordinates are right handed, with +Y up for a
 //! conventional camera looking down -Z. Screen coordinates start at top left.
 
-use crate::{Color, Error, Render, Result, Vec3};
+use crate::{Color, Error, Render, Result, Vec2, Vec3};
 
 /// A perspective camera with a positive near distance and no far plane.
 #[derive(Clone, Copy, Debug)]
@@ -146,6 +146,64 @@ impl Mesh3d {
     }
 }
 
+/// Opaque, tightly packed RGB texels in row-major order, starting at top left.
+#[derive(Debug)]
+pub struct Texture3d {
+    width: usize,
+    height: usize,
+    pixels: Vec<[u8; 3]>,
+}
+
+impl Texture3d {
+    /// Both dimensions must be positive and match the number of pixels.
+    pub fn new(width: usize, height: usize, pixels: Vec<[u8; 3]>) -> Result<Self> {
+        if pixels.is_empty() || width.checked_mul(height) != Some(pixels.len()) {
+            return Err(Error::Config("invalid 3D texture dimensions".into()));
+        }
+        Ok(Self {
+            width,
+            height,
+            pixels,
+        })
+    }
+
+    fn sample(&self, uv: Vec2) -> Color {
+        let x = ((uv.x * self.width as f32) as usize).min(self.width - 1);
+        let y = ((uv.y * self.height as f32) as usize).min(self.height - 1);
+        let [r, g, b] = self.pixels[y * self.width + x];
+        Color::rgb8(r, g, b)
+    }
+}
+
+/// A mesh paired with UVs for each triangle corner. Adjacent faces may
+/// share positions while using different texture coordinates along a seam.
+pub struct UvMesh3d<'a> {
+    mesh: &'a Mesh3d,
+    uvs: &'a [[Vec2; 3]],
+}
+
+impl<'a> UvMesh3d<'a> {
+    /// Supply one triple of finite UVs per triangle, in its original index
+    /// order. (0, 0) is the top left and (1, 1) is the bottom right.
+    pub fn new(mesh: &'a Mesh3d, uvs: &'a [[Vec2; 3]]) -> Result<Self> {
+        if mesh.triangles.len() != uvs.len()
+            || uvs
+                .iter()
+                .flatten()
+                .any(|uv| !uv.x.is_finite() || !uv.y.is_finite())
+        {
+            return Err(Error::Config("invalid mesh texture coordinates".into()));
+        }
+        Ok(Self { mesh, uvs })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Corner {
+    position: Vec3,
+    uv: Vec2,
+}
+
 /// CPU color and reciprocal-depth buffers, reused across frames.
 pub struct Render3d {
     /// Use one camera for all instances between clears.
@@ -200,6 +258,34 @@ impl Render3d {
     /// Rasterize both sides of each face. Color is treated as opaque.
     /// The nearest surface wins, with the first draw winning exact ties.
     pub fn draw_mesh(&mut self, mesh: &Mesh3d, instance: Transform3d, color: Color) {
+        self.draw_faces(mesh, instance, |view, _, positions, light| {
+            let face = (color * light).with_alpha(1.0);
+            view.clip_triangle(positions, [Vec2::ZERO; 3], |_| face);
+        });
+    }
+
+    /// Draw an opaque texture with perspective-correct nearest-neighbor
+    /// sampling. UVs outside the unit square clamp to the nearest edge.
+    /// Shares depth testing and directional light with [Self::draw_mesh].
+    pub fn draw_textured(
+        &mut self,
+        mesh: &UvMesh3d<'_>,
+        instance: Transform3d,
+        texture: &Texture3d,
+    ) {
+        self.draw_faces(mesh.mesh, instance, |view, index, positions, light| {
+            view.clip_triangle(positions, mesh.uvs[index], |uv| {
+                (texture.sample(uv) * light).with_alpha(1.0)
+            });
+        });
+    }
+
+    fn draw_faces(
+        &mut self,
+        mesh: &Mesh3d,
+        instance: Transform3d,
+        mut draw: impl FnMut(&mut Self, usize, [Vec3; 3], f32),
+    ) {
         let camera = self.camera;
         let transform = instance.transform();
         self.view.clear();
@@ -209,37 +295,54 @@ impl Render3d {
                 .map(|&p| camera.view_vector(transform(p) - camera.eye)),
         );
         let light = camera.view_vector(self.light_direction.normalize());
-        for &[i, j, k] in &mesh.triangles {
+        for (index, &[i, j, k]) in mesh.triangles.iter().enumerate() {
             let [a, b, c] = [self.view[i], self.view[j], self.view[k]];
             if !finite(a) || !finite(b) || !finite(c) {
                 continue;
             }
-            let mut face = color;
+            let mut intensity = 1.0;
             if light != Vec3::ZERO {
                 // Positive view Z points forward, reversing handedness.
                 let normal = (c - a).cross(b - a).normalize();
-                face = color * (0.3 + 0.7 * normal.dot(light).max(0.0));
+                intensity = 0.3 + 0.7 * normal.dot(light).max(0.0);
             }
-            self.clip_triangle([a, b, c], face.with_alpha(1.0));
+            draw(self, index, [a, b, c], intensity);
         }
     }
 
     // Clip before the perspective divide. A single plane leaves at most a quad.
-    fn clip_triangle(&mut self, vertices: [Vec3; 3], color: Color) {
+    fn clip_triangle(
+        &mut self,
+        positions: [Vec3; 3],
+        uvs: [Vec2; 3],
+        shade: impl Fn(Vec2) -> Color + Copy,
+    ) {
         let near = self.camera.near;
-        let mut polygon = [Vec3::ZERO; 4];
+        let vertices = [0, 1, 2].map(|i| Corner {
+            position: positions[i],
+            uv: uvs[i],
+        });
+        let mut polygon = [vertices[0]; 4];
         let mut count = 0;
         let mut prev = vertices[2];
         for p in vertices {
-            if (prev.z < near) != (p.z < near) {
+            if (prev.position.z < near) != (p.position.z < near) {
                 // Use the same direction on shared edges to avoid cracks.
-                let (lo, hi) = if prev.z < near { (prev, p) } else { (p, prev) };
-                let mut hit = lo.lerp(hi, (near - lo.z) / (hi.z - lo.z));
-                hit.z = near;
-                polygon[count] = hit;
+                let (lo, hi) = if prev.position.z < near {
+                    (prev, p)
+                } else {
+                    (p, prev)
+                };
+                let t = (near - lo.position.z) / (hi.position.z - lo.position.z);
+                let mut position = lo.position.lerp(hi.position, t);
+                position.z = near;
+                polygon[count] = Corner {
+                    position,
+                    uv: lo.uv * (1.0 - t) + hi.uv * t,
+                };
                 count += 1;
             }
-            if p.z >= near {
+            if p.position.z >= near {
                 polygon[count] = p;
                 count += 1;
             }
@@ -247,7 +350,8 @@ impl Render3d {
         }
         let half_h = self.height as f32 * 0.5;
         let focal = self.camera.focal * half_h;
-        for p in &mut polygon[..count] {
+        for corner in &mut polygon[..count] {
+            let p = &mut corner.position;
             let inv_z = p.z.recip();
             *p = Vec3::new(
                 self.width as f32 * 0.5 + p.x * inv_z * focal,
@@ -256,43 +360,66 @@ impl Render3d {
             );
         }
         for i in 2..count {
-            self.rasterize(polygon[0], polygon[i - 1], polygon[i], color);
+            self.rasterize([polygon[0], polygon[i - 1], polygon[i]], shade);
         }
     }
 
-    fn rasterize(&mut self, a: Vec3, b: Vec3, c: Vec3, color: Color) {
-        // Signed edge functions give barycentric weights at pixel centers.
+    fn rasterize(&mut self, corners: [Corner; 3], shade: impl Fn(Vec2) -> Color) {
+        let [a, b, c] = corners.map(|v| v.position);
+        let left = a.x.min(b.x).min(c.x) as usize;
+        let top = a.y.min(b.y).min(c.y) as usize;
+        let right = (a.x.max(b.x).max(c.x).ceil() as usize).min(self.width);
+        let bottom = (a.y.max(b.y).max(c.y).ceil() as usize).min(self.height);
+        if left >= right || top >= bottom {
+            return;
+        }
+        // Widen before multiplying. Cancellation near a shared edge must
+        // not make a thin neighboring face cover the same pixel.
         let edge = |p: Vec3, q: Vec3| {
-            let dx = q.x - p.x;
-            let dy = q.y - p.y;
-            let offset = p.x * q.y - p.y * q.x;
-            move |x: f32, y: f32| dx * y - dy * x + offset
+            let (px, py) = (f64::from(p.x), f64::from(p.y));
+            let (qx, qy) = (f64::from(q.x), f64::from(q.y));
+            let offset = px * qy - py * qx;
+            move |x: f64, y: f64| (qx - px) * y - (qy - py) * x + offset
         };
         let wa = edge(b, c);
         let wb = edge(c, a);
         let wc = edge(a, b);
-        let area = wc(c.x, c.y);
+        let area = wc(c.x.into(), c.y.into());
         if area == 0.0 || !area.is_finite() {
             return;
         }
-        let left = a.x.min(b.x).min(c.x) as usize;
-        let top = a.y.min(b.y).min(c.y) as usize;
-        let right = a.x.max(b.x).max(c.x).ceil() as usize;
-        let bottom = a.y.max(b.y).max(c.y).ceil() as usize;
         let sign = area.signum();
-        for y in top..bottom.min(self.height) {
-            for x in left..right.min(self.width) {
-                let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-                let (u, v, w) = (wa(px, py), wb(px, py), wc(px, py));
-                if u * sign < 0.0 || v * sign < 0.0 || w * sign < 0.0 {
+        let inv_area = area.abs().recip();
+        // Evaluate each edge once per row and step by its x derivative.
+        let step = |p: Vec3, q: Vec3| (f64::from(p.y) - f64::from(q.y)) * sign;
+        let (du, dv, dw) = (step(b, c), step(c, a), step(a, b));
+        for y in top..bottom {
+            let (px, py) = (left as f64 + 0.5, y as f64 + 0.5);
+            let mut row = (wa(px, py) * sign, wb(px, py) * sign, wc(px, py) * sign);
+            for x in left..right {
+                let (u, v, w) = row;
+                row = (u + du, v + dv, w + dw);
+                if u < 0.0 || v < 0.0 || w < 0.0 {
                     continue;
                 }
                 // 1/z, unlike camera-space z, is linear in screen space.
-                let depth = (u * a.z + v * b.z + w * c.z) / area;
+                let u = u * f64::from(a.z);
+                let v = v * f64::from(b.z);
+                let w = w * f64::from(c.z);
+                let sum = u + v + w;
+                let depth = (sum * inv_area) as f32;
                 let index = y * self.width + x;
                 if depth > self.depth[index] && depth.is_finite() {
                     self.depth[index] = depth;
-                    self.colors[index] = color;
+                    // Divide the UV/z plane by 1/z only for visible texels.
+                    // A constant shader lets the compiler elide all UV work.
+                    let [s, t, r] = corners.map(|corner| corner.uv);
+                    let inv = sum.recip();
+                    let interpolate = |x: f32, y: f32, z: f32| {
+                        ((u * f64::from(x) + v * f64::from(y) + w * f64::from(z)) * inv) as f32
+                    };
+                    self.colors[index] =
+                        shade(Vec2::new(interpolate(s.x, t.x, r.x), interpolate(s.y, t.y, r.y)));
                 }
             }
         }
@@ -355,6 +482,39 @@ mod tests {
     }
 
     #[test]
+    fn uv_layout_and_texture_storage_are_checked_once() {
+        let mesh = triangle([Vec3::ZERO, Vec3::X, Vec3::Y]);
+        assert!(UvMesh3d::new(&mesh, &[]).is_err());
+        assert!(UvMesh3d::new(&mesh, &[[Vec2::new(f32::NAN, 1.0); 3]]).is_err());
+        assert!(Texture3d::new(0, 1, vec![]).is_err());
+        assert!(Texture3d::new(1, 2, vec![[0; 3]]).is_err());
+        assert!(Texture3d::new(usize::MAX, 2, vec![[0; 3]]).is_err());
+        let texture = Texture3d::new(2, 1, vec![[255; 3], [0; 3]]).unwrap();
+        assert_eq!(texture.sample(Vec2::new(-1.0, 0.0)), Color::WHITE);
+        assert_eq!(texture.sample(Vec2::new(2.0, 1.0)), Color::BLACK);
+    }
+
+    #[test]
+    fn near_clip_interpolates_uvs_before_the_perspective_divide() {
+        let mut view = Render3d::new(16, 16, camera()).unwrap();
+        let mesh = triangle([
+            Vec3::new(-2.0, -2.0, -2.0),
+            Vec3::new(2.0, -2.0, -2.0),
+            Vec3::Y * 2.0,
+        ]);
+        // The near plane cuts both sides at v=0.5. Rows 8..16 are visible.
+        let uv = UvMesh3d::new(&mesh, &[[Vec2::Y, Vec2::Y, Vec2::ZERO]]).unwrap();
+        let stripes = Texture3d::new(1, 8, (0..8).map(|i| [i, 0, 0]).collect()).unwrap();
+        view.draw_textured(&uv, Transform3d::default(), &stripes);
+        assert!(view.pixels()[..128].iter().all(|&p| p == Color::CLEAR));
+        for (i, row) in view.pixels()[128..].chunks(16).enumerate() {
+            let t = (i as f32 + 0.5) / 8.0;
+            let texel = (8.0 / (2.0 - t)) as u8;
+            assert!(row.iter().all(|&p| p == Color::rgb8(texel, 0, 0)));
+        }
+    }
+
+    #[test]
     fn nonuniform_scale_precedes_rotation_and_translation() {
         let instance = Transform3d {
             translation: Vec3::X,
@@ -380,6 +540,22 @@ mod tests {
             view.draw_mesh(&triangle(face), Transform3d::default(), Color::WHITE);
         }
         assert!(view.pixels().iter().all(|&p| p == Color::CLEAR));
+    }
+
+    #[test]
+    fn narrow_side_cannot_paint_over_the_front_just_inside_a_shared_edge() {
+        // A pixel from the OBJ gate model viewed at a grazing angle. In
+        // single precision the two large products in the edge offset cancel.
+        let eye = Vec3::new(0.01592548, 2.3, -9.999988);
+        let camera = Camera3d::look_at(eye, Vec3::ZERO, Vec3::Y, 0.67, 0.1).unwrap();
+        let mut view = Render3d::new(240, 180, camera).unwrap();
+        let a = Vec3::new(2.0, -1.5999908, -0.37998962);
+        let b = Vec3::new(1.25, a.y, a.z);
+        let front = triangle([Vec3::new(a.x, 1.0, a.z), a, b]);
+        let side = triangle([b, a, Vec3::new(a.x, a.y, -a.z)]);
+        view.draw_mesh(&front, Transform3d::default(), Color::WHITE);
+        view.draw_mesh(&side, Transform3d::default(), Color::BLACK);
+        assert_eq!(view.pixels()[131 * 240 + 85], Color::WHITE);
     }
 
     #[test]

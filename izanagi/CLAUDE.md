@@ -39,6 +39,7 @@ examples/
   hello.rs     — 3-line smoke test
   pong.rs      — full game, --terminal flag
   prism_trail.rs — 3D tile puzzle, --play or --terminal
+  lumen_vault.rs — textured first-person maze, --play or --terminal
   particles.rs — 500/s, HSV, fade, --terminal
   neural_softbody.rs — tactile neural surrogate soft-body lattice around a rounded post and capsule rail, fixed-step headless demo
   platformer.rs — gravity + swept-AABB + state machine
