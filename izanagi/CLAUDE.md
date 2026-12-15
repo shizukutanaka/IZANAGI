@@ -13,6 +13,7 @@ src/
   assets.rs    — Assets, Handle (byte cache)
   audio.rs     — Audio, Voice (null backend)
   render.rs    — Render, Color, Draw (immediate-mode)
+  render3d.rs  — perspective camera, indexed meshes, CPU depth buffer
   scene.rs     — Scene, Node (parent-child Mat3)
   state.rs     — States<S> (pushdown automaton)
   tween.rs     — Tween, Timer (f32 animation)
@@ -37,6 +38,7 @@ src/
 examples/
   hello.rs     — 3-line smoke test
   pong.rs      — full game, --terminal flag
+  prism_trail.rs — 3D tile puzzle, --play or --terminal
   particles.rs — 500/s, HSV, fade, --terminal
   neural_softbody.rs — tactile neural surrogate soft-body lattice around a rounded post and capsule rail, fixed-step headless demo
   platformer.rs — gravity + swept-AABB + state machine

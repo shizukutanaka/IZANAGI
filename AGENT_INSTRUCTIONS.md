@@ -26,7 +26,7 @@
 | clippy 警告(`--workspace --all-targets`) | 0 |
 | rustfmt | clean |
 | kit モジュール数 | **2451**(`izanagi_kit/src/*.rs`。`tests/docs_are_current.rs` が検証)|
-| engine モジュール数 | **27**(`izanagi/src/*.rs`。同上)|
+| engine モジュール数 | **28**(`izanagi/src/*.rs`。同上)|
 | 決定論 pinned hash | `PINNED_FINAL_HASH=0xd1a9236e96a2c802` / `PINNED_ROGUELIKE_HASH=0x5286d1420200fe66`(不変) |
 | kit_bridge 統合ハッシュ | `353498ec4fbcd160`(headless == engine-hosted) |
 | panic 経路(実装コード) | `panic!` **0**・assert 系マクロは**命名済み15サイトに凍結**(両クレートで `clippy::unwrap_used`/`expect_used`/`panic` を `deny`。弱め属性・新規 panic マクロはテストが落とす) |
@@ -96,7 +96,7 @@ doctest・テスト・example・bin の4ターゲットが緑**で、さらに `
 5. **「green」の定義が1つ** — `tools/gate.sh` の7段(最終段は tarball を展開して
    **doctest まで走らせる**)。pre-push フックと CI 提案が
    同じスクリプトを呼ぶので、ローカルと CI が定義上ずれない。
-6. **エンジンとキットの境界が測定され機械検査される** — engine 25 モジュール中 8 が
+6. **エンジンとキットの境界が測定され機械検査される** — engine 28 モジュール中 8 が
    完全に float-free。`rng` は整数コアが replay-safe、便利側がそうでないという
    **分割**まで明記されている。
 7. **研究駆動の開発記録** — `RESEARCH.md` に出典・実装 commit・見送り理由が残り、

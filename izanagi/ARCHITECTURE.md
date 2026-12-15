@@ -120,6 +120,7 @@ src/
 ├── audio.rs      # Audio, Voice
 ├── audio_pcm.rs  # minimal WAV/PCM decoding
 ├── render.rs     # Render, Color, Draw
+├── render3d.rs   # Camera3d, Mesh3d, Transform3d, Render3d
 ├── camera.rs     # 2D camera, world<->screen
 ├── scene.rs      # Scene, Node, parent-child Mat3
 ├── sprite.rs     # sprite sheets, frame animation

@@ -6,6 +6,36 @@ use izanagi::backend::NullBackend;
 use izanagi::{Color, Engine, Key, Rect, Vec2};
 
 #[test]
+fn mesh_runs_compose_with_the_engine_draw_list() {
+    use izanagi::{Camera3d, Draw, Mesh3d, Render3d, Transform3d, Vec3};
+
+    let camera =
+        Camera3d::look_at(Vec3::Z * 1.5, Vec3::ZERO, Vec3::Y, std::f32::consts::FRAC_PI_2, 0.1)
+            .unwrap();
+    let mut view = Render3d::new(12, 8, camera).unwrap();
+    let cube = Mesh3d::cube();
+    Engine::with_backend(Box::new(NullBackend::new().with_frames(2)))
+        .run(|e| {
+            view.clear();
+            assert!(view.pixels().iter().all(|&p| p == Color::CLEAR));
+            view.draw_mesh(&cube, Transform3d::default(), Color::WHITE);
+            view.blit(&mut e.render, 3.0, 5.0);
+            e.render.text(0.0, 0.0, 1.0, Color::WHITE, "HUD");
+            let (_, draws, _) = e.render.drain();
+            // The cube covers a centered 4x4 square, one run per row.
+            assert_eq!(draws.len(), 5);
+            for (row, draw) in draws[..4].iter().enumerate() {
+                let Draw::Rect { x, y, w, h, color } = *draw else {
+                    panic!("expected a run")
+                };
+                assert_eq!((x, y, w, h, color), (7.0, 7.0 + row as f32, 4.0, 1.0, Color::WHITE));
+            }
+            assert!(matches!(draws[4], Draw::Text { .. }));
+        })
+        .unwrap();
+}
+
+#[test]
 fn full_game_loop_runs_for_n_frames() {
     let backend = Box::new(NullBackend::new().with_frames(100));
     let mut frames_seen = 0u64;

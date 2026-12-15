@@ -1,0 +1,429 @@
+//! Opaque 3D meshes on the existing immediate-mode draw list.
+//!
+//! Build meshes once. Each frame, [clear](Render3d::clear) the depth buffer,
+//! [draw](Render3d::draw_mesh) the instances, then [blit](Render3d::blit)
+//! before drawing the HUD. Coordinates are right handed, with +Y up for a
+//! conventional camera looking down -Z. Screen coordinates start at top left.
+
+use crate::{Color, Error, Render, Result, Vec3};
+
+/// A perspective camera with a positive near distance and no far plane.
+#[derive(Clone, Copy, Debug)]
+pub struct Camera3d {
+    eye: Vec3,
+    right: Vec3,
+    up: Vec3,
+    forward: Vec3,
+    focal: f32,
+    near: f32,
+}
+
+impl Camera3d {
+    /// Aim at a world point. The vertical field of view is in radians, in
+    /// (0, π). Rejects invalid lenses, coincident points and parallel up axes.
+    pub fn look_at(eye: Vec3, target: Vec3, up: Vec3, fov_y: f32, near: f32) -> Result<Self> {
+        let forward = (target - eye).normalize();
+        let right = forward.cross(up).normalize();
+        let focal = 1.0 / (0.5 * fov_y).tan();
+        if !finite(right)
+            || right == Vec3::ZERO
+            || !finite(forward)
+            || !(0.0..std::f32::consts::PI).contains(&fov_y)
+            || !focal.is_finite()
+            || !near.is_finite()
+            || near <= 0.0
+            || !near.recip().is_finite()
+        {
+            return Err(Error::Config("invalid perspective camera".into()));
+        }
+        Ok(Self {
+            eye,
+            right,
+            up: right.cross(forward),
+            forward,
+            focal,
+            near,
+        })
+    }
+
+    fn view_vector(self, v: Vec3) -> Vec3 {
+        Vec3::new(v.dot(self.right), v.dot(self.up), v.dot(self.forward))
+    }
+}
+
+fn finite(v: Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+/// Instance transform. Default is the identity.
+#[derive(Clone, Copy, Debug)]
+pub struct Transform3d {
+    /// World-space offset applied last.
+    pub translation: Vec3,
+    /// Radians about X, then Y, then Z, applied after scaling.
+    pub rotation: Vec3,
+    /// Local scale on each axis.
+    pub scale: Vec3,
+}
+
+impl Default for Transform3d {
+    fn default() -> Self {
+        Self {
+            translation: Vec3::ZERO,
+            rotation: Vec3::ZERO,
+            scale: Vec3::new(1.0, 1.0, 1.0),
+        }
+    }
+}
+
+impl Transform3d {
+    // Compute the trigonometric terms once per instance.
+    fn transform(self) -> impl Fn(Vec3) -> Vec3 {
+        let (sx, cx) = self.rotation.x.sin_cos();
+        let (sy, cy) = self.rotation.y.sin_cos();
+        let (sz, cz) = self.rotation.z.sin_cos();
+        move |v| {
+            let x = v.x * self.scale.x;
+            let y = v.y * self.scale.y;
+            let z = v.z * self.scale.z;
+            let (y, z) = (cx * y - sx * z, sx * y + cx * z);
+            let (x, z) = (cy * x + sy * z, -sy * x + cy * z);
+            Vec3::new(cz * x - sz * y, sz * x + cz * y, z) + self.translation
+        }
+    }
+}
+
+/// Reusable indexed triangle geometry in local coordinates.
+#[derive(Clone, Debug)]
+pub struct Mesh3d {
+    vertices: Vec<Vec3>,
+    triangles: Vec<[usize; 3]>,
+}
+
+impl Mesh3d {
+    /// Indices start at zero. Use counterclockwise winding as viewed from
+    /// outside for lighting. Rejects missing vertices and non-finite positions.
+    pub fn new(vertices: Vec<Vec3>, triangles: Vec<[usize; 3]>) -> Result<Self> {
+        if !vertices.iter().copied().all(finite)
+            || triangles.iter().flatten().any(|&i| i >= vertices.len())
+        {
+            return Err(Error::Config("invalid mesh vertex or index".into()));
+        }
+        Ok(Self {
+            vertices,
+            triangles,
+        })
+    }
+
+    /// Unit cube centered on the origin. Scale an instance to make a box.
+    pub fn cube() -> Self {
+        Self {
+            vertices: vec![
+                Vec3::new(-0.5, -0.5, -0.5),
+                Vec3::new(0.5, -0.5, -0.5),
+                Vec3::new(0.5, 0.5, -0.5),
+                Vec3::new(-0.5, 0.5, -0.5),
+                Vec3::new(-0.5, -0.5, 0.5),
+                Vec3::new(0.5, -0.5, 0.5),
+                Vec3::new(0.5, 0.5, 0.5),
+                Vec3::new(-0.5, 0.5, 0.5),
+            ],
+            triangles: vec![
+                [0, 2, 1],
+                [0, 3, 2],
+                [4, 5, 6],
+                [4, 6, 7],
+                [0, 4, 7],
+                [0, 7, 3],
+                [1, 2, 6],
+                [1, 6, 5],
+                [3, 7, 6],
+                [3, 6, 2],
+                [0, 1, 5],
+                [0, 5, 4],
+            ],
+        }
+    }
+}
+
+/// CPU color and reciprocal-depth buffers, reused across frames.
+pub struct Render3d {
+    /// Use one camera for all instances between clears.
+    pub camera: Camera3d,
+    /// World direction toward the light. Zero disables shading (default).
+    /// Lit faces receive 30% ambient plus up to 70% diffuse light.
+    pub light_direction: Vec3,
+    width: usize,
+    height: usize,
+    colors: Vec<Color>,
+    depth: Vec<f32>,
+    view: Vec<Vec3>,
+}
+
+impl Render3d {
+    /// Allocate a fixed-size viewport. Dimensions must be positive and the
+    /// buffers must fit in memory.
+    pub fn new(width: u32, height: u32, camera: Camera3d) -> Result<Self> {
+        let invalid = || Error::Config("invalid or oversized 3D viewport".into());
+        let count = width
+            .checked_mul(height)
+            .filter(|&n| n > 0)
+            .ok_or_else(invalid)? as usize;
+        let mut colors = Vec::new();
+        let mut depth = Vec::new();
+        colors.try_reserve_exact(count).map_err(|_| invalid())?;
+        depth.try_reserve_exact(count).map_err(|_| invalid())?;
+        colors.resize(count, Color::CLEAR);
+        depth.resize(count, 0.0);
+        Ok(Self {
+            camera,
+            light_direction: Vec3::ZERO,
+            width: width as usize,
+            height: height as usize,
+            colors,
+            depth,
+            view: Vec::new(),
+        })
+    }
+
+    /// Start a new frame with no covered pixels.
+    pub fn clear(&mut self) {
+        self.depth.fill(0.0);
+        self.colors.fill(Color::CLEAR);
+    }
+
+    /// Row-major colors for direct framebuffer consumers. Empty pixels are clear.
+    pub fn pixels(&self) -> &[Color] {
+        &self.colors
+    }
+
+    /// Rasterize both sides of each face. Color is treated as opaque.
+    /// The nearest surface wins, with the first draw winning exact ties.
+    pub fn draw_mesh(&mut self, mesh: &Mesh3d, instance: Transform3d, color: Color) {
+        let camera = self.camera;
+        let transform = instance.transform();
+        self.view.clear();
+        self.view.extend(
+            mesh.vertices
+                .iter()
+                .map(|&p| camera.view_vector(transform(p) - camera.eye)),
+        );
+        let light = camera.view_vector(self.light_direction.normalize());
+        for &[i, j, k] in &mesh.triangles {
+            let [a, b, c] = [self.view[i], self.view[j], self.view[k]];
+            if !finite(a) || !finite(b) || !finite(c) {
+                continue;
+            }
+            let mut face = color;
+            if light != Vec3::ZERO {
+                // Positive view Z points forward, reversing handedness.
+                let normal = (c - a).cross(b - a).normalize();
+                face = color * (0.3 + 0.7 * normal.dot(light).max(0.0));
+            }
+            self.clip_triangle([a, b, c], face.with_alpha(1.0));
+        }
+    }
+
+    // Clip before the perspective divide. A single plane leaves at most a quad.
+    fn clip_triangle(&mut self, vertices: [Vec3; 3], color: Color) {
+        let near = self.camera.near;
+        let mut polygon = [Vec3::ZERO; 4];
+        let mut count = 0;
+        let mut prev = vertices[2];
+        for p in vertices {
+            if (prev.z < near) != (p.z < near) {
+                // Use the same direction on shared edges to avoid cracks.
+                let (lo, hi) = if prev.z < near { (prev, p) } else { (p, prev) };
+                let mut hit = lo.lerp(hi, (near - lo.z) / (hi.z - lo.z));
+                hit.z = near;
+                polygon[count] = hit;
+                count += 1;
+            }
+            if p.z >= near {
+                polygon[count] = p;
+                count += 1;
+            }
+            prev = p;
+        }
+        let half_h = self.height as f32 * 0.5;
+        let focal = self.camera.focal * half_h;
+        for p in &mut polygon[..count] {
+            let inv_z = p.z.recip();
+            *p = Vec3::new(
+                self.width as f32 * 0.5 + p.x * inv_z * focal,
+                half_h - p.y * inv_z * focal,
+                inv_z,
+            );
+        }
+        for i in 2..count {
+            self.rasterize(polygon[0], polygon[i - 1], polygon[i], color);
+        }
+    }
+
+    fn rasterize(&mut self, a: Vec3, b: Vec3, c: Vec3, color: Color) {
+        // Signed edge functions give barycentric weights at pixel centers.
+        let edge = |p: Vec3, q: Vec3| {
+            let dx = q.x - p.x;
+            let dy = q.y - p.y;
+            let offset = p.x * q.y - p.y * q.x;
+            move |x: f32, y: f32| dx * y - dy * x + offset
+        };
+        let wa = edge(b, c);
+        let wb = edge(c, a);
+        let wc = edge(a, b);
+        let area = wc(c.x, c.y);
+        if area == 0.0 || !area.is_finite() {
+            return;
+        }
+        let left = a.x.min(b.x).min(c.x) as usize;
+        let top = a.y.min(b.y).min(c.y) as usize;
+        let right = a.x.max(b.x).max(c.x).ceil() as usize;
+        let bottom = a.y.max(b.y).max(c.y).ceil() as usize;
+        let sign = area.signum();
+        for y in top..bottom.min(self.height) {
+            for x in left..right.min(self.width) {
+                let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+                let (u, v, w) = (wa(px, py), wb(px, py), wc(px, py));
+                if u * sign < 0.0 || v * sign < 0.0 || w * sign < 0.0 {
+                    continue;
+                }
+                // 1/z, unlike camera-space z, is linear in screen space.
+                let depth = (u * a.z + v * b.z + w * c.z) / area;
+                let index = y * self.width + x;
+                if depth > self.depth[index] && depth.is_finite() {
+                    self.depth[index] = depth;
+                    self.colors[index] = color;
+                }
+            }
+        }
+    }
+
+    /// Append horizontal runs of covered pixels to the 2D draw list at (x,y).
+    /// One pixel corresponds to one canvas unit. Earlier draws show through gaps.
+    pub fn blit(&self, render: &mut Render, x: f32, y: f32) {
+        for (line, row) in self.colors.chunks_exact(self.width).enumerate() {
+            let mut start = 0;
+            while start < row.len() {
+                let color = row[start];
+                let mut end = start + 1;
+                while end < row.len() && row[end] == color {
+                    end += 1;
+                }
+                if color.a > 0.0 {
+                    render.rect(
+                        x + start as f32,
+                        y + line as f32,
+                        (end - start) as f32,
+                        1.0,
+                        color,
+                    );
+                }
+                start = end;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f32::consts::FRAC_PI_2;
+
+    fn camera() -> Camera3d {
+        Camera3d::look_at(Vec3::ZERO, -Vec3::Z, Vec3::Y, FRAC_PI_2, 1.0).unwrap()
+    }
+
+    fn triangle(vertices: [Vec3; 3]) -> Mesh3d {
+        Mesh3d::new(vertices.to_vec(), vec![[0, 1, 2]]).unwrap()
+    }
+
+    #[test]
+    fn invalid_inputs_are_rejected() {
+        for (target, fov, near) in [
+            (Vec3::ZERO, 1.0, 0.1),
+            (Vec3::Y, 1.0, 0.1),
+            (Vec3::Z, 0.0, 0.1),
+            (Vec3::Z, f32::NAN, 0.1),
+            (Vec3::Z, 1.0, -1.0),
+        ] {
+            assert!(Camera3d::look_at(Vec3::ZERO, target, Vec3::Y, fov, near).is_err());
+        }
+        assert!(Render3d::new(0, 8, camera()).is_err());
+        assert!(Render3d::new(u32::MAX, u32::MAX, camera()).is_err());
+        assert!(Mesh3d::new(vec![Vec3::ZERO], vec![[0, 1, 2]]).is_err());
+        assert!(Mesh3d::new(vec![Vec3::X * f32::INFINITY], vec![]).is_err());
+    }
+
+    #[test]
+    fn nonuniform_scale_precedes_rotation_and_translation() {
+        let instance = Transform3d {
+            translation: Vec3::X,
+            rotation: Vec3::Y * FRAC_PI_2,
+            scale: Vec3::new(2.0, 1.0, 3.0),
+        };
+        let transformed = instance.transform()(Vec3::X + Vec3::Z);
+        assert!((transformed - Vec3::new(4.0, 0.0, -2.0)).len() < 1e-5);
+    }
+
+    #[test]
+    fn crossing_faces_clip_at_near_before_projection() {
+        let mut view = Render3d::new(16, 16, camera()).unwrap();
+        let a = Vec3::new(-2.0, -2.0, -2.0);
+        let b = Vec3::new(2.0, -2.0, -2.0);
+        let c = Vec3::new(0.0, 2.0, 0.0);
+        view.draw_mesh(&triangle([a, b, c]), Transform3d::default(), Color::WHITE);
+        // Intersections at (+/-1, 0, -1) project to the left and right edges.
+        assert!(view.pixels()[..128].iter().all(|&p| p == Color::CLEAR));
+        assert!(view.pixels()[128..].iter().all(|&p| p == Color::WHITE));
+        view.clear();
+        for face in [[a, a, b], [c, Vec3::Z, Vec3::X]] {
+            view.draw_mesh(&triangle(face), Transform3d::default(), Color::WHITE);
+        }
+        assert!(view.pixels().iter().all(|&p| p == Color::CLEAR));
+    }
+
+    #[test]
+    fn intersecting_faces_use_reciprocal_depth_in_either_order() {
+        let mut view = Render3d::new(16, 16, camera()).unwrap();
+        // Both faces project to the same triangle. The slope crosses the
+        // flat face at x=12 (1/z=1/3), not x=4 as linear z would predict.
+        let slope = triangle([
+            Vec3::new(-1.0, -1.0, -1.0),
+            Vec3::new(9.0, -9.0, -9.0),
+            Vec3::new(-1.0, 1.0, -1.0),
+        ]);
+        let flat = triangle([
+            Vec3::new(-3.0, -3.0, -3.0),
+            Vec3::new(3.0, -3.0, -3.0),
+            Vec3::new(-3.0, 3.0, -3.0),
+        ]);
+        for reverse in [false, true] {
+            view.clear();
+            let mut layers = [(&slope, Color::WHITE), (&flat, Color::BLACK)];
+            if reverse {
+                layers.reverse();
+            }
+            for (mesh, color) in layers {
+                view.draw_mesh(mesh, Transform3d::default(), color);
+            }
+            assert_eq!(view.pixels()[15 * 16 + 11], Color::WHITE);
+            assert_eq!(view.pixels()[15 * 16 + 12], Color::BLACK);
+        }
+    }
+
+    #[test]
+    fn light_uses_world_normals_and_clear_resets_depth() {
+        let mut view = Render3d::new(9, 9, camera()).unwrap();
+        let cube = Mesh3d::cube();
+        for (distance, light, expected) in [(2.0, Vec3::Z, 1.0), (4.0, -Vec3::Z, 0.3)] {
+            view.clear();
+            view.light_direction = light;
+            let instance = Transform3d {
+                translation: -Vec3::Z * distance,
+                ..Transform3d::default()
+            };
+            view.draw_mesh(&cube, instance, Color::WHITE);
+            assert_eq!(view.pixels()[40], Color::rgba(expected, expected, expected, 1.0));
+        }
+    }
+}
