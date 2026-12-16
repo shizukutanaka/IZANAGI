@@ -460,6 +460,40 @@ struct Particle {
     pinned: bool,
 }
 
+// Keep each particle's hits in shape order. Adding two pre-summed normals
+// would change f32 rounding for the second endpoint of a muscle.
+#[derive(Default)]
+struct ParticleContacts {
+    normals: Vec<Vec2>,
+    ranges: Vec<std::ops::Range<usize>>,
+}
+
+impl ParticleContacts {
+    fn muscle_summary(&self, muscle: &Muscle) -> (f32, Vec2) {
+        let mut fraction = 0.0;
+        let mut sum = Vec2::ZERO;
+        let mut touches = 0;
+        for index in [muscle.a, muscle.b] {
+            let Some(range) = self.ranges.get(index) else {
+                continue;
+            };
+            if !range.is_empty() {
+                fraction += 0.5;
+                touches += range.len();
+                for &normal in &self.normals[range.clone()] {
+                    sum += normal;
+                }
+            }
+        }
+        let mean = if touches == 0 {
+            Vec2::ZERO
+        } else {
+            sum / touches as f32
+        };
+        (fraction, mean)
+    }
+}
+
 /// A mass–spring soft body whose muscles can be driven by a neural network.
 ///
 /// Particles keep explicit velocities and integrate with semi-implicit Euler.
@@ -685,7 +719,7 @@ impl SoftBody {
     /// Plane contacts use the plane normal; circle and capsule contacts use the
     /// outward contact normal at the touching particle.
     pub fn sense_with_shapes(&self, shapes: &[CollisionShape]) -> Vec<f32> {
-        let (contact_fraction, contact_normal) = self.contact_summary_shapes(shapes);
+        let (contact_fraction, contact_normal) = self.contact_summary_shapes(shapes, None);
         self.contact_sensor_vec(contact_fraction, contact_normal)
     }
 
@@ -698,10 +732,16 @@ impl SoftBody {
     /// This local layout lets one policy output distinguish which part of the
     /// body is touching instead of receiving only a body-wide contact summary.
     pub fn sense_with_muscle_contacts(&self, shapes: &[CollisionShape]) -> Vec<f32> {
-        let (contact_fraction, contact_normal) = self.contact_summary_shapes(shapes);
+        if self.muscles.is_empty() {
+            return self.sense_with_shapes(shapes);
+        }
+        let mut contacts = ParticleContacts::default();
+        let (contact_fraction, contact_normal) =
+            self.contact_summary_shapes(shapes, Some(&mut contacts));
         let center = self.center();
         let velocity = self.mean_velocity();
-        let mut out = vec![
+        let mut out = Vec::with_capacity(7 + 4 * self.muscles.len());
+        out.extend_from_slice(&[
             center.x,
             center.y,
             velocity.x,
@@ -709,9 +749,9 @@ impl SoftBody {
             contact_fraction,
             contact_normal.x,
             contact_normal.y,
-        ];
+        ]);
         for muscle in &self.muscles {
-            let (local_fraction, local_normal) = self.muscle_contact_summary_shapes(shapes, muscle);
+            let (local_fraction, local_normal) = contacts.muscle_summary(muscle);
             out.push(self.strain(muscle));
             out.push(local_fraction);
             out.push(local_normal.x);
@@ -943,40 +983,6 @@ impl SoftBody {
         out
     }
 
-    fn muscle_contact_summary_shapes(
-        &self,
-        shapes: &[CollisionShape],
-        muscle: &Muscle,
-    ) -> (f32, Vec2) {
-        let mut touching_endpoints = 0_usize;
-        let mut normal_sum = Vec2::ZERO;
-        let mut touches = 0_usize;
-        for index in [muscle.a, muscle.b] {
-            let Some(particle) = self.particles.get(index) else {
-                continue;
-            };
-            let mut endpoint_touching = false;
-            for shape in shapes {
-                let (signed, normal) = shape_contact(*shape, particle.pos);
-                if signed <= CONTACT_TOLERANCE {
-                    endpoint_touching = true;
-                    normal_sum += normal;
-                    touches += 1;
-                }
-            }
-            if endpoint_touching {
-                touching_endpoints += 1;
-            }
-        }
-        let fraction = touching_endpoints as f32 / 2.0;
-        let normal = if touches == 0 {
-            Vec2::ZERO
-        } else {
-            normal_sum / touches as f32
-        };
-        (fraction, normal)
-    }
-
     fn actuate_from_inputs(&mut self, network: &NeuralNetwork, inputs: &[f32]) -> bool {
         let Some(outputs) = network.eval(inputs) else {
             return false;
@@ -1020,24 +1026,36 @@ impl SoftBody {
         (fraction, normal)
     }
 
-    fn contact_summary_shapes(&self, shapes: &[CollisionShape]) -> (f32, Vec2) {
-        if self.particles.is_empty() {
+    fn contact_summary_shapes(
+        &self,
+        shapes: &[CollisionShape],
+        mut contacts: Option<&mut ParticleContacts>,
+    ) -> (f32, Vec2) {
+        if self.particles.is_empty() || shapes.is_empty() {
             return (0.0, Vec2::ZERO);
+        }
+        if let Some(cache) = contacts.as_deref_mut() {
+            cache.ranges.reserve(self.particles.len());
         }
         let mut contacting_particles = 0_usize;
         let mut normal_sum = Vec2::ZERO;
         let mut touches = 0_usize;
         for particle in &self.particles {
-            let mut particle_touching = false;
+            let start = touches;
             for shape in shapes {
                 let (signed, normal) = shape_contact(*shape, particle.pos);
                 if signed <= CONTACT_TOLERANCE {
-                    particle_touching = true;
+                    if let Some(cache) = contacts.as_deref_mut() {
+                        cache.normals.push(normal);
+                    }
                     normal_sum += normal;
                     touches += 1;
                 }
             }
-            if particle_touching {
+            if let Some(cache) = contacts.as_deref_mut() {
+                cache.ranges.push(start..touches);
+            }
+            if start != touches {
                 contacting_particles += 1;
             }
         }
@@ -1697,6 +1715,41 @@ mod tests {
         assert_eq!(sense[8], 0.5);
         assert_eq!(sense[9], 1.0);
         assert_eq!(sense[10], 0.0);
+    }
+
+    #[test]
+    fn shared_endpoint_contacts_match_separate_particle_pairs() {
+        let v = |x: i32, y: i32| Vec2::new(x as f32, y as f32);
+        let points = [v(0, 0), v(2, 0), v(8, -5), v(0, 3)];
+        let mut body = SoftBody::new(&points);
+        let floor = CollisionPlane::new(v(0, 0), v(0, -1), 0.0).expect("floor");
+        // Reversing the first pair changes the last bit of the mean y normal.
+        let post = CollisionCircle::new(v(1, 2), 3.0, 0.0).expect("post");
+        let rail = CollisionCapsule::new(v(0, -1), v(0, -3), 1.0, 0.0).expect("rail");
+        let shapes: [CollisionShape; 3] = [floor.into(), post.into(), rail.into()];
+        assert_eq!(body.sense_with_muscle_contacts(&shapes), body.sense_with_shapes(&shapes));
+        for (a, b) in [(0, 1), (1, 0), (2, 0), (1, 2)] {
+            assert!(body.add_muscle(a, b, 1.0));
+        }
+        for count in 0..=shapes.len() {
+            let shapes = &shapes[..count];
+            let global = body.sense_with_shapes(shapes);
+            let mut expected = global[..7].to_vec();
+            for (muscle, &strain) in body.muscles().iter().zip(&global[7..]) {
+                let pair = SoftBody::new(&[points[muscle.a], points[muscle.b]]);
+                expected.push(strain);
+                expected.extend_from_slice(&pair.sense_with_shapes(shapes)[4..7]);
+            }
+            let actual = body.sense_with_muscle_contacts(shapes);
+            let bits = |values: Vec<f32>| values.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+            assert_eq!(bits(actual), bits(expected));
+        }
+
+        body.muscles_mut()[0].b = usize::MAX;
+        let actual = body.sense_with_muscle_contacts(&shapes);
+        let one = SoftBody::new(&points[..1]).sense_with_shapes(&shapes);
+        assert_eq!(actual[8], 0.5);
+        assert_eq!(&actual[9..11], &one[5..7]);
     }
 
     #[test]
