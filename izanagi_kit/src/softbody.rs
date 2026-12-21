@@ -384,7 +384,7 @@ impl ParticleContacts {
     fn at(pos: Vec2, shapes: &[CollisionShape]) -> Self {
         let mut hits = Self::default();
         for &shape in shapes {
-            if let Some((_, normal)) = shape_contact(shape, pos) {
+            if let Some((_, normal)) = tactile_contact(shape, pos) {
                 hits.normal_x += normal.x.raw() as i128;
                 hits.normal_y += normal.y.raw() as i128;
                 hits.touches += 1;
@@ -948,37 +948,57 @@ impl SoftBody {
 
     fn resolve_colliders(&mut self, planes: &[CollisionPlane]) -> bool {
         let mut corrected = false;
-        for plane in planes {
-            for i in 0..self.pos.len() {
-                let signed = (self.pos[i] - plane.point).dot(plane.normal);
-                corrected |= self.resolve_contact(i, signed, plane.normal, plane.friction);
-            }
+        for &plane in planes {
+            corrected |= self.resolve_plane(plane);
         }
         corrected
+    }
+
+    fn resolve_plane(&mut self, plane: CollisionPlane) -> bool {
+        self.resolve_penetrations(plane.friction, |pos| {
+            let signed = (pos - plane.point).dot(plane.normal);
+            (signed < Fixed::ZERO).then_some((signed, plane.normal))
+        })
     }
 
     fn resolve_shapes(&mut self, shapes: &[CollisionShape]) -> bool {
         let mut corrected = false;
-        for shape in shapes {
-            for i in 0..self.pos.len() {
-                if let Some((signed, normal)) = shape_contact(*shape, self.pos[i]) {
-                    corrected |= self.resolve_contact(i, signed, normal, shape_friction(*shape));
+        for &shape in shapes {
+            corrected |= match shape {
+                CollisionShape::Plane(plane) => self.resolve_plane(plane),
+                CollisionShape::Circle(circle) => {
+                    self.resolve_penetrations(circle.friction, |pos| {
+                        radial_contact(pos - circle.center, circle.radius, ContactKind::Penetration)
+                    })
                 }
+                CollisionShape::Capsule(capsule) => self
+                    .resolve_penetrations(capsule.friction, |pos| {
+                        capsule_contact(capsule, pos, ContactKind::Penetration)
+                    }),
+            };
+        }
+        corrected
+    }
+
+    fn resolve_penetrations(
+        &mut self,
+        friction: Fixed,
+        contact: impl Fn(Vec2) -> Option<(Fixed, Vec2)>,
+    ) -> bool {
+        let mut corrected = false;
+        for i in 0..self.pos.len() {
+            if self.pinned[i] {
+                continue;
+            }
+            if let Some((signed, normal)) = contact(self.pos[i]) {
+                self.resolve_contact(i, signed, normal, friction);
+                corrected = true;
             }
         }
         corrected
     }
 
-    fn resolve_contact(
-        &mut self,
-        index: usize,
-        signed: Fixed,
-        normal: Vec2,
-        friction: Fixed,
-    ) -> bool {
-        if self.pinned[index] || signed >= Fixed::ZERO {
-            return false;
-        }
+    fn resolve_contact(&mut self, index: usize, signed: Fixed, normal: Vec2, friction: Fixed) {
         let velocity_before = self.pos[index] - self.prev[index];
         self.pos[index] = self.pos[index] - normal.scale(signed);
 
@@ -991,7 +1011,6 @@ impl SoftBody {
         let tangential_velocity = velocity - normal_velocity;
         velocity = normal_velocity + tangential_velocity.scale(Fixed::ONE - friction);
         self.prev[index] = self.pos[index] - velocity;
-        true
     }
 
     fn relax_muscles(&mut self) -> bool {
@@ -1048,16 +1067,28 @@ impl DetHash for SoftBody {
     }
 }
 
-fn outside_contact(squared: Fixed, radius: Fixed) -> bool {
-    // Fixed::sqrt floors the root of the scaled, saturating squared length.
-    // floor(sqrt(n)) > limit iff n >= (limit + 1)^2, even at the last quantum.
-    let outside = radius.raw() as i64 + CONTACT_TOLERANCE.raw() as i64 + 1;
-    squared.raw() as i64 * Fixed::ONE.raw() as i64 >= outside * outside
+#[derive(Clone, Copy)]
+enum ContactKind {
+    Tactile,
+    Penetration,
 }
 
-fn radial_contact(delta: Vec2, radius: Fixed) -> Option<(Fixed, Vec2)> {
+impl ContactKind {
+    fn outside(self, squared: Fixed, radius: Fixed) -> bool {
+        // Fixed::sqrt floors the scaled root. The first excluded raw length
+        // is the radius itself for penetration, but beyond tolerance for touch.
+        let radius = radius.raw() as i64;
+        let outside = match self {
+            Self::Tactile => radius + CONTACT_TOLERANCE.raw() as i64 + 1,
+            Self::Penetration => radius,
+        };
+        squared.raw() as i64 * Fixed::ONE.raw() as i64 >= outside * outside
+    }
+}
+
+fn radial_contact(delta: Vec2, radius: Fixed, kind: ContactKind) -> Option<(Fixed, Vec2)> {
     let squared = delta.len_sq();
-    if outside_contact(squared, radius) {
+    if kind.outside(squared, radius) {
         return None;
     }
     let length = squared.sqrt();
@@ -1069,19 +1100,23 @@ fn radial_contact(delta: Vec2, radius: Fixed) -> Option<(Fixed, Vec2)> {
     Some((length - radius, normal))
 }
 
-fn capsule_contact(capsule: CollisionCapsule, pos: Vec2) -> Option<(Fixed, Vec2)> {
+fn capsule_contact(
+    capsule: CollisionCapsule,
+    pos: Vec2,
+    kind: ContactKind,
+) -> Option<(Fixed, Vec2)> {
     let lo = Vec2::min(capsule.a, capsule.b);
     let hi = Vec2::max(capsule.a, capsule.b);
     let nearest = pos.clamp(lo, hi);
     // For an axis-aligned segment (including a single point) the box is
     // the segment itself. Otherwise it bounds even the rounded projection.
     if lo.x == hi.x || lo.y == hi.y {
-        return radial_contact(pos - nearest, capsule.radius);
+        return radial_contact(pos - nearest, capsule.radius, kind);
     }
-    if pos != nearest && outside_contact(pos.distance_sq(nearest), capsule.radius) {
+    if pos != nearest && kind.outside(pos.distance_sq(nearest), capsule.radius) {
         return None;
     }
-    radial_contact(pos - closest_on_segment(capsule, pos), capsule.radius)
+    radial_contact(pos - closest_on_segment(capsule, pos), capsule.radius, kind)
 }
 
 fn closest_on_segment(capsule: CollisionCapsule, pos: Vec2) -> Vec2 {
@@ -1107,22 +1142,16 @@ fn closest_on_segment(capsule: CollisionCapsule, pos: Vec2) -> Vec2 {
     }
 }
 
-fn shape_contact(shape: CollisionShape, pos: Vec2) -> Option<(Fixed, Vec2)> {
+fn tactile_contact(shape: CollisionShape, pos: Vec2) -> Option<(Fixed, Vec2)> {
     match shape {
         CollisionShape::Plane(plane) => {
             let signed = (pos - plane.point).dot(plane.normal);
             (signed <= CONTACT_TOLERANCE).then_some((signed, plane.normal))
         }
-        CollisionShape::Circle(circle) => radial_contact(pos - circle.center, circle.radius),
-        CollisionShape::Capsule(capsule) => capsule_contact(capsule, pos),
-    }
-}
-
-fn shape_friction(shape: CollisionShape) -> Fixed {
-    match shape {
-        CollisionShape::Plane(plane) => plane.friction,
-        CollisionShape::Circle(circle) => circle.friction,
-        CollisionShape::Capsule(capsule) => capsule.friction,
+        CollisionShape::Circle(circle) => {
+            radial_contact(pos - circle.center, circle.radius, ContactKind::Tactile)
+        }
+        CollisionShape::Capsule(capsule) => capsule_contact(capsule, pos, ContactKind::Tactile),
     }
 }
 
@@ -1608,12 +1637,42 @@ mod tests {
                     let signed = length - radius;
                     let expected = (signed <= CONTACT_TOLERANCE).then_some((signed, normal));
                     assert_eq!(
-                        radial_contact(delta, radius),
+                        radial_contact(delta, radius, ContactKind::Tactile),
                         expected,
+                        "{delta:?}, {radius:?}"
+                    );
+                    assert_eq!(
+                        radial_contact(delta, radius, ContactKind::Penetration),
+                        (signed < Fixed::ZERO).then_some((signed, normal)),
                         "{delta:?}, {radius:?}"
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn touching_and_pinned_particles_are_sensed_but_not_corrected() {
+        let shapes = [
+            CollisionShape::from(CollisionPlane::new(v(0, 1), v(0, 1), Fixed::ONE).expect("plane")),
+            CollisionShape::from(
+                CollisionCircle::new(Vec2::ZERO, Fixed::ONE, Fixed::ONE).expect("circle"),
+            ),
+            CollisionShape::from(
+                CollisionCapsule::new(v(-1, 0), v(1, 0), Fixed::ONE, Fixed::ONE).expect("capsule"),
+            ),
+        ];
+        for shape in shapes {
+            let mut body = SoftBody::new(&[v(0, 1), Vec2::ZERO]);
+            body.prev[0] = v(-1, 2);
+            body.pin(1);
+            let before = body.clone();
+            assert_eq!(body.sense_with_shapes(&[shape])[4], Fixed::ONE);
+            assert!(!body.resolve_shapes(&[shape]));
+            assert_eq!(body, before);
+            body.unpin(1);
+            assert!(body.resolve_shapes(&[shape]));
+            assert_ne!(body.positions()[1], Vec2::ZERO);
         }
     }
 
@@ -1689,11 +1748,13 @@ mod tests {
                         for y in coords {
                             let pos = rv(x, y);
                             let closest = closest_on_segment(capsule, pos);
-                            assert_eq!(
-                                capsule_contact(capsule, pos),
-                                radial_contact(pos - closest, radius),
-                                "{capsule:?}, {pos:?}"
-                            );
+                            for kind in [ContactKind::Tactile, ContactKind::Penetration] {
+                                assert_eq!(
+                                    capsule_contact(capsule, pos, kind),
+                                    radial_contact(pos - closest, radius, kind),
+                                    "{capsule:?}, {pos:?}"
+                                );
+                            }
                         }
                     }
                 }
