@@ -1082,8 +1082,7 @@ impl SoftBody {
         for particle in &self.particles {
             let start = touches;
             for shape in shapes {
-                let (signed, normal) = shape_contact(*shape, particle.pos);
-                if signed <= CONTACT_TOLERANCE {
+                if let Some(normal) = contact_normal(*shape, particle.pos) {
                     if let Some(cache) = contacts.as_deref_mut() {
                         cache.normals.push(normal);
                     }
@@ -1111,25 +1110,46 @@ impl SoftBody {
         for plane in planes {
             for i in 0..self.particles.len() {
                 let signed = (self.particles[i].pos - plane.point).dot(plane.normal);
-                self.resolve_contact(i, signed, plane.normal, plane.friction);
+                self.resolve_contact(i, signed, || plane.normal, plane.friction);
             }
         }
     }
 
     fn resolve_shapes(&mut self, shapes: &[CollisionShape]) {
-        for shape in shapes {
-            for i in 0..self.particles.len() {
-                let (signed, normal) = shape_contact(*shape, self.particles[i].pos);
-                self.resolve_contact(i, signed, normal, shape_friction(*shape));
+        for &shape in shapes {
+            match shape {
+                CollisionShape::Plane(plane) => self.resolve_colliders(&[plane]),
+                CollisionShape::Circle(circle) => {
+                    self.resolve_radial(circle.radius, circle.friction, |pos| pos - circle.center)
+                }
+                CollisionShape::Capsule(capsule) => {
+                    self.resolve_radial(capsule.radius, capsule.friction, |pos| {
+                        capsule_delta(capsule, pos)
+                    })
+                }
             }
         }
     }
 
-    fn resolve_contact(&mut self, index: usize, signed: f32, normal: Vec2, friction: f32) {
+    fn resolve_radial(&mut self, radius: f32, friction: f32, delta_at: impl Fn(Vec2) -> Vec2) {
+        for i in 0..self.particles.len() {
+            let delta = delta_at(self.particles[i].pos);
+            self.resolve_contact(i, delta.len() - radius, || radial_normal(delta), friction);
+        }
+    }
+
+    fn resolve_contact(
+        &mut self,
+        index: usize,
+        signed: f32,
+        normal: impl FnOnce() -> Vec2,
+        friction: f32,
+    ) {
         let particle = &mut self.particles[index];
         if particle.pinned || particle.inv_mass <= 0.0 || signed >= 0.0 {
             return;
         }
+        let normal = normal();
         particle.pos -= normal * signed;
         let inward_speed = particle.vel.dot(normal);
         if inward_speed < 0.0 {
@@ -1141,18 +1161,15 @@ impl SoftBody {
     }
 }
 
-fn circle_contact(circle: CollisionCircle, pos: Vec2) -> (f32, Vec2) {
-    let delta = pos - circle.center;
-    let signed = delta.len() - circle.radius;
-    let normal = if delta.len_sq() > 1e-12 {
+fn radial_normal(delta: Vec2) -> Vec2 {
+    if delta.len_sq() > 1e-12 {
         delta.normalize()
     } else {
         Vec2::X
-    };
-    (signed, normal)
+    }
 }
 
-fn capsule_contact(capsule: CollisionCapsule, pos: Vec2) -> (f32, Vec2) {
+fn capsule_delta(capsule: CollisionCapsule, pos: Vec2) -> Vec2 {
     let segment = capsule.b - capsule.a;
     let len_sq = segment.len_sq();
     let closest = if len_sq <= 1e-12 {
@@ -1161,30 +1178,19 @@ fn capsule_contact(capsule: CollisionCapsule, pos: Vec2) -> (f32, Vec2) {
         let t = ((pos - capsule.a).dot(segment) / len_sq).clamp(0.0, 1.0);
         capsule.a + segment * t
     };
-    let delta = pos - closest;
-    let signed = delta.len() - capsule.radius;
-    let normal = if delta.len_sq() > 1e-12 {
-        delta.normalize()
-    } else {
-        Vec2::X
+    pos - closest
+}
+
+fn contact_normal(shape: CollisionShape, pos: Vec2) -> Option<Vec2> {
+    let (delta, radius) = match shape {
+        CollisionShape::Plane(plane) => {
+            let signed = (pos - plane.point).dot(plane.normal);
+            return (signed <= CONTACT_TOLERANCE).then_some(plane.normal);
+        }
+        CollisionShape::Circle(circle) => (pos - circle.center, circle.radius),
+        CollisionShape::Capsule(capsule) => (capsule_delta(capsule, pos), capsule.radius),
     };
-    (signed, normal)
-}
-
-fn shape_contact(shape: CollisionShape, pos: Vec2) -> (f32, Vec2) {
-    match shape {
-        CollisionShape::Plane(plane) => ((pos - plane.point).dot(plane.normal), plane.normal),
-        CollisionShape::Circle(circle) => circle_contact(circle, pos),
-        CollisionShape::Capsule(capsule) => capsule_contact(capsule, pos),
-    }
-}
-
-fn shape_friction(shape: CollisionShape) -> f32 {
-    match shape {
-        CollisionShape::Plane(plane) => plane.friction,
-        CollisionShape::Circle(circle) => circle.friction,
-        CollisionShape::Capsule(capsule) => capsule.friction,
-    }
+    (delta.len() - radius <= CONTACT_TOLERANCE).then(|| radial_normal(delta))
 }
 
 fn mean_vec(values: &[Vec2]) -> Vec2 {
@@ -1539,6 +1545,40 @@ mod tests {
         assert!(CollisionCircle::new(Vec2::ZERO, f32::NAN, 0.0).is_none());
         let frictionless = CollisionCircle::new(Vec2::ZERO, 1.0, -2.0).expect("clamps");
         assert_eq!(frictionless.friction(), 0.0);
+    }
+
+    #[test]
+    fn radial_sensors_include_near_misses_without_resolving_them() {
+        let circle = CollisionCircle::new(Vec2::ZERO, 1.0, 0.5).expect("circle");
+        let rail = CollisionCapsule::new(-Vec2::X, Vec2::X, 1.0, 0.5).expect("rail");
+        let points = [
+            Vec2::Y,
+            Vec2::new(0.0, 1.0 + CONTACT_TOLERANCE * 0.5),
+            Vec2::new(0.0, 1.0 + CONTACT_TOLERANCE * 2.0),
+        ];
+        for shape in [CollisionShape::from(circle), CollisionShape::from(rail)] {
+            let mut body = SoftBody::new(&points);
+            body.set_velocity(1, Vec2::new(2.0, -1.0));
+            let sense = body.sense_with_shapes(&[shape]);
+            assert_eq!(&sense[4..7], &[2.0 / 3.0, 0.0, 1.0]);
+            assert_eq!(contact_normal(shape, Vec2::new(f32::NAN, 0.0)), None);
+            let before = body.clone();
+            body.resolve_shapes(&[shape]);
+            assert_eq!(body, before);
+        }
+    }
+
+    #[test]
+    fn mixed_radial_shapes_use_the_previous_correction_in_slice_order() {
+        let circle = CollisionCircle::new(Vec2::ZERO, 1.0, 0.0).expect("circle");
+        let rail = CollisionCapsule::new(Vec2::new(1.25, -1.0), Vec2::new(1.25, 1.0), 1.0, 0.0)
+            .expect("rail");
+        let mut a = SoftBody::new(&[Vec2::new(0.5, 0.0)]);
+        let mut b = a.clone();
+        a.step_with_shapes(0.01, Vec2::ZERO, &[circle.into(), rail.into()]);
+        b.step_with_shapes(0.01, Vec2::ZERO, &[rail.into(), circle.into()]);
+        assert_eq!(a.position(0), Some(Vec2::new(0.25, 0.0)));
+        assert_eq!(b.position(0), Some(Vec2::X));
     }
 
     #[test]
