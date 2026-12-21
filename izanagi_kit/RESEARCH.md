@@ -7902,6 +7902,13 @@ platform、横たわった柱のような有限長の形状を表せなかった
 public API pin、両 example の rail 非貫通と再現性。
 
 
+**神経サロゲート軟体物理の接触判定の高速化（kit）**: 円とカプセルでは、
+従来の `Fixed::sqrt` が使う被開平数を `n = delta.len_sq().raw() × 65536`、
+半径と触覚の許容幅の raw 値の和を `r` とすると、非接触条件は
+`floor(sqrt(n)) > r`、すなわち `n >= (r + 1)²`。丸め・飽和後の
+`len_sq` を使うので境界判定が変わらず、非接触なら整数平方根も法線の
+計算も不要になる。許容幅内でもめり込みがなければ位置は補正しない。
+
 ## 第434次：seeded policy evolution — deterministic neuroevolution
 
 第433次までで neural surrogate soft-body は推論・学習済み重み入力・接触環境・触覚

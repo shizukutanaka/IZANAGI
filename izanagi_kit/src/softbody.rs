@@ -384,8 +384,7 @@ impl ParticleContacts {
     fn at(pos: Vec2, shapes: &[CollisionShape]) -> Self {
         let mut hits = Self::default();
         for &shape in shapes {
-            let (signed, normal) = shape_contact(shape, pos);
-            if signed <= CONTACT_TOLERANCE {
+            if let Some((_, normal)) = shape_contact(shape, pos) {
                 hits.normal_x += normal.x.raw() as i128;
                 hits.normal_y += normal.y.raw() as i128;
                 hits.touches += 1;
@@ -966,8 +965,9 @@ impl SoftBody {
     fn resolve_shapes(&mut self, shapes: &[CollisionShape]) {
         for shape in shapes {
             for i in 0..self.pos.len() {
-                let (signed, normal) = shape_contact(*shape, self.pos[i]);
-                self.resolve_contact(i, signed, normal, shape_friction(*shape));
+                if let Some((signed, normal)) = shape_contact(*shape, self.pos[i]) {
+                    self.resolve_contact(i, signed, normal, shape_friction(*shape));
+                }
             }
         }
     }
@@ -1039,16 +1039,24 @@ impl DetHash for SoftBody {
     }
 }
 
-fn circle_contact(circle: CollisionCircle, pos: Vec2) -> (Fixed, Vec2) {
-    let delta = pos - circle.center;
-    let signed = delta.len() - circle.radius;
-    let normal = delta
-        .normalize()
-        .unwrap_or(Vec2::new(Fixed::ONE, Fixed::ZERO));
-    (signed, normal)
+fn radial_contact(delta: Vec2, radius: Fixed) -> Option<(Fixed, Vec2)> {
+    // Fixed::sqrt floors the root of the scaled, saturating squared length.
+    // floor(sqrt(n)) > limit iff n >= (limit + 1)^2, even at the last quantum.
+    let squared = delta.len_sq();
+    let outside = radius.raw() as i64 + CONTACT_TOLERANCE.raw() as i64 + 1;
+    if squared.raw() as i64 * Fixed::ONE.raw() as i64 >= outside * outside {
+        return None;
+    }
+    let length = squared.sqrt();
+    let normal = if length == Fixed::ZERO {
+        Vec2::new(Fixed::ONE, Fixed::ZERO)
+    } else {
+        Vec2::new(delta.x.div(length), delta.y.div(length))
+    };
+    Some((length - radius, normal))
 }
 
-fn capsule_contact(capsule: CollisionCapsule, pos: Vec2) -> (Fixed, Vec2) {
+fn capsule_contact(capsule: CollisionCapsule, pos: Vec2) -> Option<(Fixed, Vec2)> {
     // Evaluate the closest-point ratio in raw integer units so short segments
     // do not disappear through Q16.16 `len_sq` rounding.
     let ax = capsule.a.x.raw() as i128;
@@ -1073,18 +1081,16 @@ fn capsule_contact(capsule: CollisionCapsule, pos: Vec2) -> (Fixed, Vec2) {
             )
         }
     };
-    let delta = pos - closest;
-    let signed = delta.len() - capsule.radius;
-    let normal = delta
-        .normalize()
-        .unwrap_or(Vec2::new(Fixed::ONE, Fixed::ZERO));
-    (signed, normal)
+    radial_contact(pos - closest, capsule.radius)
 }
 
-fn shape_contact(shape: CollisionShape, pos: Vec2) -> (Fixed, Vec2) {
+fn shape_contact(shape: CollisionShape, pos: Vec2) -> Option<(Fixed, Vec2)> {
     match shape {
-        CollisionShape::Plane(plane) => ((pos - plane.point).dot(plane.normal), plane.normal),
-        CollisionShape::Circle(circle) => circle_contact(circle, pos),
+        CollisionShape::Plane(plane) => {
+            let signed = (pos - plane.point).dot(plane.normal);
+            (signed <= CONTACT_TOLERANCE).then_some((signed, plane.normal))
+        }
+        CollisionShape::Circle(circle) => radial_contact(pos - circle.center, circle.radius),
         CollisionShape::Capsule(capsule) => capsule_contact(capsule, pos),
     }
 }
@@ -1484,6 +1490,68 @@ mod tests {
             velocity.x > Fixed::ZERO,
             "friction removed all tangent motion"
         );
+    }
+
+    #[test]
+    fn radial_culling_matches_full_distance_at_contact_boundaries() {
+        let components = [
+            i32::MIN,
+            -65537,
+            -257,
+            0,
+            1,
+            255,
+            256,
+            65536,
+            1234567,
+            i32::MAX,
+        ];
+        for x in components {
+            for y in components {
+                let delta = rv(x, y);
+                let length = delta.len();
+                let normal = delta.normalize().unwrap_or(v(1, 0));
+                for radius in [
+                    Fixed::from_raw(1),
+                    length - Fixed::from_raw(2),
+                    length - CONTACT_TOLERANCE,
+                    length,
+                    length + CONTACT_TOLERANCE,
+                    Fixed::MAX,
+                ] {
+                    if radius <= Fixed::ZERO {
+                        continue;
+                    }
+                    let signed = length - radius;
+                    let expected = (signed <= CONTACT_TOLERANCE).then_some((signed, normal));
+                    assert_eq!(
+                        radial_contact(delta, radius),
+                        expected,
+                        "{delta:?}, {radius:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn radial_sensor_tolerance_does_not_move_separated_particles() {
+        let shapes = [
+            CollisionShape::from(
+                CollisionCircle::new(Vec2::ZERO, Fixed::ONE, Fixed::ZERO).expect("circle"),
+            ),
+            CollisionShape::from(
+                CollisionCapsule::new(v(-1, 0), v(1, 0), Fixed::ONE, Fixed::ZERO).expect("capsule"),
+            ),
+        ];
+        // Q16.16 floors the square and then the root: these lengths are 65537 and 65538.
+        let points = [rv(0, 65538), rv(0, 65539)];
+        for shape in shapes {
+            let mut body = SoftBody::new(&points);
+            assert_eq!(body.sense_with_shapes(&[shape])[4], f(1, 2));
+            body.step_with_shapes(Vec2::ZERO, Fixed::ONE, 1, &[shape]);
+            assert_eq!(body.positions(), &points);
+        }
     }
 
     #[test]
