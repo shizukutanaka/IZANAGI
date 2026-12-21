@@ -108,30 +108,28 @@ const LN2_RAW: i32 = 45426;
 /// [`Fixed::exp2`].
 const LOG2E_RAW: i32 = 94548;
 
-/// Floor of the integer square root of `n`, computed bit-by-bit with only
-/// add/shift/compare. (`u64::isqrt` would be cleaner but stabilised in 1.84,
-/// past this crate's 1.75 MSRV.) Deterministic on every target.
+/// Floor of the square root of `n` by integer Newton iteration.
+/// (`u64::isqrt` stabilised in 1.84, past this crate's 1.75 MSRV.)
 ///
 /// Shared by `geometry::isqrt` — keep this the crate's single integer-square-
 /// root implementation.
 pub(crate) fn isqrt_u64(n: u64) -> u64 {
-    let mut rem = n;
-    let mut root: u64 = 0;
-    // Largest power of four not exceeding `n`.
-    let mut bit: u64 = 1 << 62;
-    while bit > rem {
-        bit >>= 2;
+    if n < 2 {
+        return n;
     }
-    while bit != 0 {
-        if rem >= root + bit {
-            rem -= root + bit;
-            root = (root >> 1) + bit;
-        } else {
-            root >>= 1;
+    // 2^shift is strictly above sqrt(n) and at most 2^32, so the first
+    // Newton step always decreases and its division is just a shift.
+    let shift = (u64::BITS - n.leading_zeros()).div_ceil(2);
+    let mut root = ((1_u64 << shift) + (n >> shift)) >> 1;
+    // Averages never undershoot floor(sqrt(n)). Stop at the first
+    // non-decreasing step to avoid oscillating just below a square.
+    loop {
+        let quotient = n / root;
+        if quotient >= root {
+            return root;
         }
-        bit >>= 2;
+        root = (root + quotient) >> 1;
     }
-    root
 }
 
 /// Round the exact rational `n / d` (with `d > 0`) to the nearest integer,
@@ -1121,6 +1119,34 @@ mod tests {
             tol,
             diff
         );
+    }
+
+    #[test]
+    fn integer_sqrt_floors_across_bit_widths_and_square_boundaries() {
+        fn check(n: u64) {
+            let root = u128::from(isqrt_u64(n));
+            let wide = u128::from(n);
+            assert!(
+                root * root <= wide && wide < (root + 1) * (root + 1),
+                "n={n}"
+            );
+        }
+        for n in 0..=u16::MAX {
+            check(u64::from(n));
+        }
+        for bit in 0..64 {
+            let power = 1_u64 << bit;
+            check(power - 1);
+            check(power);
+            check(power + 1);
+        }
+        for root in [65535_u64, 65536, 1234567, 1 << 31, u64::from(u32::MAX)] {
+            let square = root * root;
+            check(square - 1);
+            check(square);
+            check(square + 1);
+        }
+        check(u64::MAX);
     }
 
     #[test]
