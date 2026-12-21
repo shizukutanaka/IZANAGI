@@ -65,7 +65,7 @@ query DSL は未実装。
 - アルゴリズム: CORDIC（sin/cos/atan2 を加算とシフトのみで、ハードウェア乗算器なしに計算）。
 
 **洗い出した改善点**
-1. ✅**実装済み** — **`sqrt()` の追加**（整数 Newton 法、`src/fixed.rs`）。神経サロゲート軟体物理で繰り返す筋長計算では、偶数ビット左シフトで正規化した入力の上位 10 ビットから、コンパイル時に生成した 2 KiB の表で初期値を求める。切り捨て前の上界の相対誤差は 1/256 未満。Newton 法で正の相対誤差は高々その二乗の半分になるため、2 回の反復後は整数平方根またはその次の整数に絞れ、最後に二乗して判別できる。負入力は従来どおり 0 へ飽和。🟢 replay-safe（`PINNED_FINAL_HASH` 不変）。
+1. ✅**実装済み** — **`sqrt()` の追加**（整数 Newton 法、`src/fixed.rs`）。神経サロゲート軟体物理の筋長計算で繰り返す除算を 2 回から 1 回に削減した。偶数ビット左シフトで正規化した入力の上位 9 ビットで区間を選び、右端 `c` での接線 `(x+c)/(2√c)` を初期値に使う。係数をコンパイル時に切り上げて持つ表は従来と同じ 2 KiB。正規化した `x` を上側の整数に丸めても、初期値の切り捨て前の相対誤差は 2⁻¹⁶ 未満。Newton 法で正の相対誤差は高々その二乗の半分になるため、1 回の反復後は整数平方根またはその次の整数に絞れ、最後に二乗して判別できる。負入力は従来どおり 0 へ飽和。🟢 replay-safe（`PINNED_FINAL_HASH` 不変）。
 2. ✅**実装済み** — **CORDIC による `sin`/`cos`/`sin_cos`/`atan2`**（テーブルではなく反復で決定的、16回・整数定数、`src/fixed.rs`）。出典: arXiv:1605.03229（Simmonds et al., 2016）, libfixmath。🟢 replay-safe。
 3. ✅**実装済み** — **丸めモードの明示**（`RoundingMode`（`Truncate` / `RoundHalfToEven`）と `Fixed::mul_with_rounding` / `Fixed::div_with_rounding` を新 API として追加、`src/fixed.rs`。`Truncate` は無印演算と bit 一致（乗算=floor・除算=0方向という既存の非対称と 0 除算飽和を含む）をグリッドテストで固定し、`RoundHalfToEven` は独立な i128 oracle と照合。既存演算の丸めは不変で `PINNED_FINAL_HASH` 不変。候補の gated 条件どおり「新 API として追加」の経路で実施。実装コミット `ff6c93c`）。出典: substrate-fixed の丸め。🟢 replay-safe（新規 API のみ）。
 4. ~~**`Vec2`/`Vec3` 等の fixed-point ベクトル型**~~ — **実装済み**: `src/vec.rs` の `Vec2`（`dot`/`length_sq`/`normalize`/`reflect`、全て Q16.16）。出典: FixedMathSharp。

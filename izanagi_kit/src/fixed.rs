@@ -108,19 +108,26 @@ const LN2_RAW: i32 = 45426;
 /// [`Fixed::exp2`].
 const LOG2E_RAW: i32 = 94548;
 
-// Ceiling of sqrt((prefix + 1) * 1024), an upper bound for each bucket.
-const ROOT_SEEDS: [u16; 1024] = {
-    let mut seeds = [0; 1024];
-    let mut prefix = 256;
-    let mut root = 512;
-    while prefix < seeds.len() {
-        while root * root < (prefix + 1) * 1024 {
-            root += 1;
+// At each bucket's upper endpoint c = (prefix + 1) * 2^23, store
+// ceil(2^46 / sqrt(c)): the smallest s with s² * (prefix + 1) >= 2^69.
+const ROOT_SLOPES: [u32; 512] = {
+    let mut slopes = [0; 512];
+    let mut prefix = 128;
+    while prefix < slopes.len() {
+        let mut lo = 1_u128 << 30;
+        let mut hi = 1_u128 << 31;
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if mid * mid * ((prefix + 1) as u128) < 1_u128 << 69 {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
         }
-        seeds[prefix] = root as u16;
+        slopes[prefix] = lo as u32;
         prefix += 1;
     }
-    seeds
+    slopes
 };
 
 /// Floor of the square root of `n` by integer Newton iteration.
@@ -132,19 +139,22 @@ pub(crate) fn isqrt_u64(n: u64) -> u64 {
     if n < 2 {
         return n;
     }
-    // An even shift puts the top ten bits in 256..=1023. Before
-    // truncation, the relative error is < 1/256: bucket width adds
-    // at most sqrt(257/256) - 1, rounding up adds less than 1/512.
+    // Normalize x = (n << shift) / 2^32, with 2^30 <= x < 2^32.
     let shift = n.leading_zeros() & !1;
-    let prefix = (n << shift) >> 54;
-    // The table accounts for 10 of the normalized root's 32 bits.
-    let seed = (u64::from(ROOT_SEEDS[prefix as usize]) << 22) >> (shift / 2);
-    // Newton reduces a positive relative error e to at most e²/2.
-    // Two steps give < 2^-35, less than one unit even for a 32-bit
-    // root. Truncation cannot go below floor(sqrt(n)); starting there
-    // can only oscillate with its successor just below a square.
+    let floor_x = (n << shift) >> 32;
+    let prefix = floor_x >> 23;
+    let c = (prefix + 1) << 23;
+    // The tangent (x+c)/(2 sqrt(c)) bounds sqrt(x) from above.
+    // Round x and the slope up; x+1+c <= 2^33 and slope < 2^31.
+    let slope = u64::from(ROOT_SLOPES[prefix as usize]);
+    // The product scales the tangent by 2^47; sqrt(n) = sqrt(x) * 2^(16-shift/2).
+    let seed = ((floor_x + 1 + c) * slope) >> (31 + shift / 2);
+    // For r = sqrt(c/x), r - 1 < 1/256. The tangent's relative error
+    // (r-1)^2/(2r) is < 2^-17. Rounding adds < 2^-29, so the total is
+    // < 2^-16. One Newton step squares and halves that bound: < 2^-33.
+    // Truncating the seed can at worst start at floor(sqrt(n)), in
+    // which case Newton can only return that value or its successor.
     let root = (seed + n / seed) >> 1;
-    let root = (root + n / root) >> 1;
     // The candidate can be 2^32 for u64::MAX.
     root - u64::from(u128::from(root) * u128::from(root) > u128::from(n))
 }
@@ -1139,6 +1149,17 @@ mod tests {
     }
 
     #[test]
+    fn square_root_slopes_round_up_without_overflow() {
+        for (prefix, &slope) in ROOT_SLOPES.iter().enumerate().skip(128) {
+            let c = (prefix as u128 + 1) << 23;
+            let s = u128::from(slope);
+            assert!((1 << 30..1 << 31).contains(&s));
+            assert!((s - 1) * (s - 1) * c < 1 << 92);
+            assert!(s * s * c >= 1 << 92);
+        }
+    }
+
+    #[test]
     fn integer_sqrt_floors_across_bit_widths_and_square_boundaries() {
         fn check(n: u64) {
             let root = u128::from(isqrt_u64(n));
@@ -1151,11 +1172,13 @@ mod tests {
         for n in 0..=u16::MAX {
             check(u64::from(n));
         }
-        // Both ends of every normalized bucket at each even shift.
-        for shift in (0..=54).step_by(2) {
+        // Both ends and both sides of the midpoint of each normalized bucket.
+        for shift in (1..=55).step_by(2) {
             let mask = (1_u64 << shift) - 1;
-            for prefix in 256_u64..1024 {
+            for prefix in 128_u64..512 {
                 check(prefix << shift);
+                check((prefix << shift) | (mask >> 1));
+                check((prefix << shift) | (1 << (shift - 1)));
                 check((prefix << shift) | mask);
             }
         }
