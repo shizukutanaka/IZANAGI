@@ -410,11 +410,20 @@ impl ParticleContacts {
             return (Fixed::ZERO, Vec2::ZERO);
         }
         let fraction = Fixed::from_raw((contacting * Fixed::ONE.raw() as i128 / count) as i32);
-        let normal = Vec2::new(
-            Fixed::from_raw((total.normal_x / total.touches) as i32),
-            Fixed::from_raw((total.normal_y / total.touches) as i32),
-        );
-        (fraction, normal)
+        // Each hit contributes one i32 per axis, so up to u32::MAX hits
+        // fit in i64 even if every component is i32::MIN.
+        let mean = |sum: i128| {
+            let raw = if total.touches <= u32::MAX as i128 {
+                (sum as i64 / total.touches as i64) as i32
+            } else {
+                (sum / total.touches) as i32
+            };
+            Fixed::from_raw(raw)
+        };
+        (
+            fraction,
+            Vec2::new(mean(total.normal_x), mean(total.normal_y)),
+        )
     }
 }
 
@@ -1946,6 +1955,32 @@ mod tests {
         assert_eq!(sense[8], f(1, 2));
         assert_eq!(sense[9], Fixed::ONE);
         assert_eq!(sense[10], Fixed::ZERO);
+    }
+
+    #[test]
+    fn contact_means_match_wide_division_at_the_hit_count_cutoff() {
+        let limit = u32::MAX as i128;
+        for touches in [
+            1,
+            2,
+            3,
+            limit - 1,
+            limit,
+            limit + 1,
+            limit + 2,
+            1_i128 << 64,
+        ] {
+            let hits = ParticleContacts {
+                normal_x: i32::MIN as i128 * touches + 1,
+                normal_y: i32::MAX as i128 * touches - 1,
+                touches,
+            };
+            let (fraction, normal) =
+                ParticleContacts::summarize([hits, ParticleContacts::default()]);
+            assert_eq!(fraction, f(1, 2));
+            assert_eq!(normal.x.raw() as i128, hits.normal_x / touches);
+            assert_eq!(normal.y.raw() as i128, hits.normal_y / touches);
+        }
     }
 
     #[test]
