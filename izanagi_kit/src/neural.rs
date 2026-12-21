@@ -272,6 +272,7 @@ pub struct Layer {
     inputs: usize,
     outputs: usize,
     weights: Vec<Fixed>,
+    active: Vec<std::ops::Range<usize>>,
     biases: Vec<Fixed>,
     activation: Activation,
 }
@@ -293,9 +294,34 @@ impl Layer {
             inputs,
             outputs,
             weights: weights.to_vec(),
+            active: Self::active_ranges(inputs, weights),
             biases: biases.to_vec(),
             activation,
         })
+    }
+
+    // A tactile policy often reads only one muscle's block per row. Keep
+    // the dense weights authoritative and trim just the outer zero runs.
+    fn active_ranges(inputs: usize, weights: &[Fixed]) -> Vec<std::ops::Range<usize>> {
+        // For short rows the range lookup can cost more than the dot product.
+        if inputs < 8 {
+            return Vec::new();
+        }
+        let rows = weights.chunks_exact(inputs);
+        if rows
+            .clone()
+            .all(|row| row[0] != Fixed::ZERO && row[inputs - 1] != Fixed::ZERO)
+        {
+            return Vec::new();
+        }
+        rows.map(|row| {
+            let Some(start) = row.iter().position(|&w| w != Fixed::ZERO) else {
+                return 0..0;
+            };
+            let trailing = row.iter().rev().take_while(|&&w| w == Fixed::ZERO).count();
+            start..inputs - trailing
+        })
+        .collect()
     }
 
     /// Number of input values this layer consumes.
@@ -329,10 +355,13 @@ impl Layer {
             return None;
         }
         let mut out = Vec::with_capacity(self.outputs);
-        for o in 0..self.outputs {
-            let mut sum = (self.biases[o].raw() as i128) << 16;
-            for (i, &x) in input.iter().enumerate() {
-                sum += self.weights[o * self.inputs + i].raw() as i128 * x.raw() as i128;
+        for (o, &bias) in self.biases.iter().enumerate() {
+            let mut sum = (bias.raw() as i128) << 16;
+            let range = self.active.get(o).cloned().unwrap_or(0..self.inputs);
+            let base = o * self.inputs;
+            let weights = &self.weights[base + range.start..base + range.end];
+            for (&w, &x) in weights.iter().zip(&input[range]) {
+                sum += w.raw() as i128 * x.raw() as i128;
             }
             out.push(self.activation.apply(fixed_from_wide(sum)));
         }
@@ -415,8 +444,11 @@ impl Network {
         if input.len() != self.input_width {
             return None;
         }
-        let mut values = input.to_vec();
-        for layer in &self.layers {
+        let Some((first, rest)) = self.layers.split_first() else {
+            return Some(input.to_vec());
+        };
+        let mut values = first.eval(input)?;
+        for layer in rest {
             values = layer.eval(&values)?;
         }
         Some(values)
@@ -444,6 +476,7 @@ pub fn mutate_network(network: &Network, rng: &mut SplitMix64, scale: Fixed) -> 
             let delta = rng.gaussian_fixed(Fixed::ZERO, scale);
             *weight = weight.saturating_add(delta);
         }
+        layer.active = Layer::active_ranges(layer.inputs, &layer.weights);
         for bias in &mut layer.biases {
             let delta = rng.gaussian_fixed(Fixed::ZERO, scale);
             *bias = bias.saturating_add(delta);
@@ -569,6 +602,38 @@ mod tests {
         assert_eq!(layer.weights().len(), 4);
         assert_eq!(layer.biases().len(), 2);
         assert_eq!(layer.activation(), Activation::Identity);
+    }
+
+    #[test]
+    fn local_policy_matches_dense_arithmetic_before_and_after_mutation() {
+        let mut weights = [Fixed::ZERO; 3 * 12];
+        weights[3] = Fixed::ONE;
+        weights[6] = f(-1, 2);
+        weights[12] = Fixed::MAX;
+        weights[23] = Fixed::MIN;
+        let biases = [f(1, 4), Fixed::ZERO, Fixed::ONE];
+        let layer =
+            Layer::new(12, 3, &weights, &biases, Activation::Identity).expect("valid shape");
+        assert_eq!(layer.active, [3..7, 0..12, 0..0]);
+        let net = Network::new(12, vec![layer]).expect("valid network");
+        let mutated = mutate_network(&net, &mut SplitMix64::new(42), f(1, 4));
+        let mut input = [f(1, 3); 12];
+        input[3] = f(-5, 4);
+        input[11] = Fixed::MIN;
+        for network in [net, mutated] {
+            let layer = &network.layers()[0];
+            let actual = network.eval(&input).expect("matching inputs");
+            for (o, row) in layer.weights().chunks_exact(12).enumerate() {
+                let mut sum = (layer.biases()[o].raw() as i128) << 16;
+                for (w, x) in row.iter().zip(input) {
+                    sum += w.raw() as i128 * x.raw() as i128;
+                }
+                assert_eq!(actual[o], fixed_from_wide(sum));
+            }
+        }
+        let bias_only =
+            Layer::new(0, 1, &[], &[Fixed::ONE], Activation::Identity).expect("empty row");
+        assert_eq!(bias_only.eval(&[]), Some(vec![Fixed::ONE]));
     }
 
     #[test]

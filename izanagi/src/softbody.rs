@@ -69,6 +69,7 @@ pub struct NeuralLayer {
     inputs: usize,
     outputs: usize,
     weights: Vec<f32>,
+    active: Vec<std::ops::Range<usize>>,
     biases: Vec<f32>,
     activation: Activation,
 }
@@ -90,9 +91,34 @@ impl NeuralLayer {
             inputs,
             outputs,
             weights: weights.to_vec(),
+            active: Self::active_ranges(inputs, weights),
             biases: biases.to_vec(),
             activation,
         })
+    }
+
+    // A tactile policy often reads only one muscle's block per row. Keep
+    // the dense weights authoritative and trim just the outer zero runs.
+    fn active_ranges(inputs: usize, weights: &[f32]) -> Vec<std::ops::Range<usize>> {
+        // For short rows the range lookup can cost more than the dot product.
+        if inputs < 8 {
+            return Vec::new();
+        }
+        let rows = weights.chunks_exact(inputs);
+        if rows
+            .clone()
+            .all(|row| row[0] != 0.0 && row[inputs - 1] != 0.0)
+        {
+            return Vec::new();
+        }
+        rows.map(|row| {
+            let Some(start) = row.iter().position(|&w| w != 0.0) else {
+                return 0..0;
+            };
+            let trailing = row.iter().rev().take_while(|&&w| w == 0.0).count();
+            start..inputs - trailing
+        })
+        .collect()
     }
 
     /// Number of input values consumed.
@@ -126,10 +152,20 @@ impl NeuralLayer {
             return None;
         }
         let mut out = Vec::with_capacity(self.outputs);
-        for o in 0..self.outputs {
-            let mut sum = self.biases[o];
-            for (i, &x) in input.iter().enumerate() {
-                sum += self.weights[o * self.inputs + i] * x;
+        // Zero times a non-finite input is NaN. Adding a zero product
+        // can also flip a negative-zero bias to positive zero.
+        let trim = !self.active.is_empty() && input.iter().all(|x| x.is_finite());
+        for (o, &bias) in self.biases.iter().enumerate() {
+            let mut sum = bias;
+            let range = if trim && bias.to_bits() != (-0.0_f32).to_bits() {
+                self.active[o].clone()
+            } else {
+                0..self.inputs
+            };
+            let base = o * self.inputs;
+            let weights = &self.weights[base + range.start..base + range.end];
+            for (&w, &x) in weights.iter().zip(&input[range]) {
+                sum += w * x;
             }
             out.push(self.activation.apply(sum));
         }
@@ -196,8 +232,11 @@ impl NeuralNetwork {
         if input.len() != self.input_width {
             return None;
         }
-        let mut values = input.to_vec();
-        for layer in &self.layers {
+        let Some((first, rest)) = self.layers.split_first() else {
+            return Some(input.to_vec());
+        };
+        let mut values = first.eval(input)?;
+        for layer in rest {
             values = layer.eval(&values)?;
         }
         Some(values)
@@ -1189,6 +1228,39 @@ mod tests {
         assert_eq!(out, vec![4.5, 2.75]);
         assert!(layer.eval(&[1.0]).is_none());
         assert!(NeuralLayer::new(2, 1, &[1.0], &[0.0], Activation::Identity).is_none());
+    }
+
+    #[test]
+    fn local_policy_matches_dense_arithmetic_including_signed_zero() {
+        let mut weights = [0.0; 4 * 12];
+        weights[3] = 1.0;
+        weights[6] = -0.5;
+        weights[12] = 2.0;
+        weights[23] = -1.0;
+        let biases = [0.25, 0.0, -0.0, 1.0];
+        let layer =
+            NeuralLayer::new(12, 4, &weights, &biases, Activation::Identity).expect("valid shape");
+        assert_eq!(layer.active, [3..7, 0..12, 0..0, 0..0]);
+        let mut input = [1.0; 12];
+        input[3] = -1.25;
+        for first in [1.0, -0.0, f32::INFINITY, f32::NAN] {
+            input[0] = first;
+            let actual = layer.eval(&input).expect("matching inputs");
+            for (o, row) in weights.chunks_exact(12).enumerate() {
+                let expected = row
+                    .iter()
+                    .zip(input)
+                    .fold(biases[o], |sum, (w, x)| sum + w * x);
+                if expected.is_nan() {
+                    assert!(actual[o].is_nan());
+                } else {
+                    assert_eq!(actual[o].to_bits(), expected.to_bits());
+                }
+            }
+        }
+        let bias_only =
+            NeuralLayer::new(0, 1, &[], &[-0.0], Activation::Identity).expect("empty row");
+        assert_eq!(bias_only.eval(&[]).expect("empty inputs")[0].to_bits(), (-0.0_f32).to_bits());
     }
 
     #[test]
