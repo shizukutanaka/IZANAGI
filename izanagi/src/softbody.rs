@@ -777,6 +777,12 @@ impl SoftBody {
             self.contact_summary_shapes(shapes, Some(&mut contacts));
         let mut out = self.sensor_prefix(7 + 4 * self.muscles.len());
         out.extend_from_slice(&[contact_fraction, contact_normal.x, contact_normal.y]);
+        if contacts.normals.is_empty() {
+            for muscle in &self.muscles {
+                out.extend_from_slice(&[self.strain(muscle), 0.0, 0.0, 0.0]);
+            }
+            return out;
+        }
         for muscle in &self.muscles {
             let (local_fraction, local_normal) = contacts.muscle_summary(muscle);
             out.push(self.strain(muscle));
@@ -1830,6 +1836,21 @@ mod tests {
         assert_eq!(sense[8], 0.5);
         assert_eq!(sense[9], 1.0);
         assert_eq!(sense[10], 0.0);
+    }
+
+    #[test]
+    fn airborne_muscles_keep_strain_and_clear_local_contacts() {
+        let mut body = SoftBody::new(&[Vec2::ZERO, Vec2::new(2.0, 0.0)]);
+        assert!(body.add_muscle(0, 1, 1.0));
+        let post = CollisionCircle::new(Vec2::X, 1.0, 0.0).expect("circle");
+        let shapes = [CollisionShape::from(post)];
+        // Opposite normals cancel, but both endpoints still touch.
+        assert_eq!(&body.sense_with_muscle_contacts(&shapes)[7..], &[1.0, 1.0, 0.0, 0.0]);
+        body.set_position(0, Vec2::Y);
+        body.set_position(1, Vec2::new(2.0, 1.0));
+        let airborne = body.sense_with_muscle_contacts(&shapes);
+        assert_eq!(airborne, body.sense_with_muscle_contacts(&[]));
+        assert_eq!(&airborne[7..], &[1.0, 0.0, 0.0, 0.0]);
     }
 
     #[test]
