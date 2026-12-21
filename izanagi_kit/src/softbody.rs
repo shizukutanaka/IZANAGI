@@ -804,8 +804,9 @@ impl SoftBody {
         accepted
     }
 
-    /// Advance one fixed tick: Verlet integration followed by `iterations`
-    /// muscle-relaxation sweeps in insertion order.
+    /// Advance one fixed tick: Verlet integration followed by up to
+    /// `iterations` muscle-relaxation sweeps in insertion order. A sweep
+    /// without corrections ends relaxation for this tick.
     ///
     /// `accel` is acceleration for one tick (the same convention as
     /// [`crate::verlet`]); `damping` scales implicit velocity, with
@@ -826,11 +827,7 @@ impl SoftBody {
         planes: &[CollisionPlane],
     ) {
         self.integrate(accel, damping);
-        self.resolve_colliders(planes);
-        for _ in 0..iterations {
-            self.relax_muscles();
-            self.resolve_colliders(planes);
-        }
+        self.solve_constraints(iterations, |body| body.resolve_colliders(planes));
     }
 
     /// Advance one fixed tick against mixed static collision shapes. Shapes
@@ -844,10 +841,18 @@ impl SoftBody {
         shapes: &[CollisionShape],
     ) {
         self.integrate(accel, damping);
-        self.resolve_shapes(shapes);
+        self.solve_constraints(iterations, |body| body.resolve_shapes(shapes));
+    }
+
+    fn solve_constraints(&mut self, iterations: usize, mut resolve: impl FnMut(&mut Self) -> bool) {
+        resolve(self);
         for _ in 0..iterations {
-            self.relax_muscles();
-            self.resolve_shapes(shapes);
+            let relaxed = self.relax_muscles();
+            let collided = resolve(self);
+            // Only a complete sweep without corrections is a fixed point.
+            if !relaxed && !collided {
+                break;
+            }
         }
     }
 
@@ -941,28 +946,38 @@ impl SoftBody {
         (fraction, normal)
     }
 
-    fn resolve_colliders(&mut self, planes: &[CollisionPlane]) {
+    fn resolve_colliders(&mut self, planes: &[CollisionPlane]) -> bool {
+        let mut corrected = false;
         for plane in planes {
             for i in 0..self.pos.len() {
                 let signed = (self.pos[i] - plane.point).dot(plane.normal);
-                self.resolve_contact(i, signed, plane.normal, plane.friction);
+                corrected |= self.resolve_contact(i, signed, plane.normal, plane.friction);
             }
         }
+        corrected
     }
 
-    fn resolve_shapes(&mut self, shapes: &[CollisionShape]) {
+    fn resolve_shapes(&mut self, shapes: &[CollisionShape]) -> bool {
+        let mut corrected = false;
         for shape in shapes {
             for i in 0..self.pos.len() {
                 if let Some((signed, normal)) = shape_contact(*shape, self.pos[i]) {
-                    self.resolve_contact(i, signed, normal, shape_friction(*shape));
+                    corrected |= self.resolve_contact(i, signed, normal, shape_friction(*shape));
                 }
             }
         }
+        corrected
     }
 
-    fn resolve_contact(&mut self, index: usize, signed: Fixed, normal: Vec2, friction: Fixed) {
+    fn resolve_contact(
+        &mut self,
+        index: usize,
+        signed: Fixed,
+        normal: Vec2,
+        friction: Fixed,
+    ) -> bool {
         if self.pinned[index] || signed >= Fixed::ZERO {
-            return;
+            return false;
         }
         let velocity_before = self.pos[index] - self.prev[index];
         self.pos[index] = self.pos[index] - normal.scale(signed);
@@ -976,39 +991,45 @@ impl SoftBody {
         let tangential_velocity = velocity - normal_velocity;
         velocity = normal_velocity + tangential_velocity.scale(Fixed::ONE - friction);
         self.prev[index] = self.pos[index] - velocity;
+        true
     }
 
-    fn relax_muscles(&mut self) {
-        for index in 0..self.muscles.len() {
-            let muscle = self.muscles[index];
-            if muscle.a >= self.pos.len() || muscle.b >= self.pos.len() {
+    fn relax_muscles(&mut self) -> bool {
+        let mut corrected = false;
+        for muscle in &self.muscles {
+            let (ia, ib) = muscle.endpoints();
+            if ia >= self.pos.len() || ib >= self.pos.len() || muscle.stiffness == Fixed::ZERO {
                 continue;
             }
-            let ia = muscle.a;
-            let ib = muscle.b;
+            let (pinned_a, pinned_b) = (self.pinned[ia], self.pinned[ib]);
+            if pinned_a && pinned_b {
+                continue;
+            }
             let delta = self.pos[ib] - self.pos[ia];
             let len = delta.len();
             if len == Fixed::ZERO {
                 continue;
             }
             let err = len - muscle.actuated_rest();
-            if err == Fixed::ZERO || muscle.stiffness == Fixed::ZERO {
+            if err == Fixed::ZERO {
                 continue;
             }
-            let correction = delta
-                .scale(err.div(len))
-                .scale(muscle.stiffness)
-                .scale(Fixed::from_ratio(1, 2));
-            match (self.pinned[ia], self.pinned[ib]) {
-                (true, true) => {}
-                (true, false) => self.pos[ib] = self.pos[ib] - correction.scale(Fixed::from_int(2)),
-                (false, true) => self.pos[ia] = self.pos[ia] + correction.scale(Fixed::from_int(2)),
-                (false, false) => {
-                    self.pos[ia] = self.pos[ia] + correction;
-                    self.pos[ib] = self.pos[ib] - correction;
-                }
+            corrected = true;
+            let mut correction = delta.scale(err.div(len));
+            if muscle.stiffness != Fixed::ONE {
+                correction = correction.scale(muscle.stiffness);
+            }
+            let correction = correction.scale(Fixed::from_ratio(1, 2));
+            if pinned_a {
+                self.pos[ib] = self.pos[ib] - correction.scale(Fixed::from_int(2));
+            } else if pinned_b {
+                self.pos[ia] = self.pos[ia] + correction.scale(Fixed::from_int(2));
+            } else {
+                self.pos[ia] = self.pos[ia] + correction;
+                self.pos[ib] = self.pos[ib] - correction;
             }
         }
+        corrected
     }
 }
 
@@ -1187,6 +1208,50 @@ mod tests {
         body.set_position(0, Vec2::ZERO);
         body.step(Vec2::ZERO, Fixed::ONE, 4);
         assert_eq!(body.sense().len(), 4);
+    }
+
+    #[test]
+    fn idle_constraints_stop_after_one_sweep() {
+        let mut body = SoftBody::new(&[v(0, 0), v(2, 0), v(4, 0)]);
+        assert!(body.add_muscle(0, 1, Fixed::ONE));
+        assert!(body.add_muscle(1, 2, Fixed::ONE));
+        body.pin(0);
+        body.pin(1);
+        body.muscles_mut()[1].stiffness = Fixed::ZERO;
+        let before = body.clone();
+        let mut passes = 0;
+        body.solve_constraints(8, |_| {
+            passes += 1;
+            false
+        });
+        assert_eq!(passes, 2); // Initial collision pass plus one full sweep.
+        assert_eq!(body, before);
+
+        body.muscles_mut()[1].stiffness = f(1, 2);
+        body.step(Vec2::ZERO, Fixed::ONE, 4);
+        assert!(body.positions()[2].x < f(7, 2));
+    }
+
+    #[test]
+    fn collision_corrections_keep_idle_muscles_from_ending_the_solve() {
+        // The slope projects the particle back through the wall on every pass.
+        let wall = CollisionPlane::new(Vec2::ZERO, v(1, 0), Fixed::ZERO).expect("wall");
+        let slope = CollisionPlane::new(Vec2::ZERO, v(-1, 1), Fixed::ZERO).expect("slope");
+        let planes = [wall, slope];
+        let shapes = planes.map(CollisionShape::from);
+        let initial = SoftBody::new(&[v(0, -8)]);
+        let mut expected = initial.clone();
+        for iterations in 0..=5 {
+            let previous = expected.clone();
+            expected.resolve_colliders(&planes);
+            assert_ne!(expected, previous);
+            let mut body = initial.clone();
+            body.step_with_colliders(Vec2::ZERO, Fixed::ONE, iterations, &planes);
+            assert_eq!(body, expected);
+            let mut mixed = initial.clone();
+            mixed.step_with_shapes(Vec2::ZERO, Fixed::ONE, iterations, &shapes);
+            assert_eq!(mixed, expected);
+        }
     }
 
     #[test]
