@@ -1177,7 +1177,12 @@ impl ParticleBounds {
     }
 
     fn contains(&self, pos: Vec2) -> bool {
-        pos.x >= self.lo.x && pos.x <= self.hi.x && pos.y >= self.lo.y && pos.y <= self.hi.y
+        // Translate the inclusive interval to [0, hi - lo]. Values below
+        // lo wrap past its width, even if the interval straddles zero.
+        let within = |v: Fixed, lo: Fixed, hi: Fixed| {
+            v.raw().wrapping_sub(lo.raw()) as u32 <= hi.raw().abs_diff(lo.raw())
+        };
+        within(pos.x, self.lo.x, self.hi.x) & within(pos.y, self.lo.y, self.hi.y)
     }
 
     fn excludes(&self, shape: CollisionShape, kind: ContactKind) -> bool {
@@ -1870,6 +1875,28 @@ mod tests {
             velocity.x > Fixed::ZERO,
             "friction removed all tangent motion"
         );
+    }
+
+    #[test]
+    fn particle_bounds_match_inclusive_ranges_at_raw_limits() {
+        let coords = [i32::MIN, i32::MIN + 1, -1, 0, 1, i32::MAX - 1, i32::MAX];
+        for (i, &lo) in coords.iter().enumerate() {
+            for &hi in &coords[i..] {
+                let bounds = ParticleBounds {
+                    lo: rv(lo, !hi),
+                    hi: rv(hi, !lo),
+                };
+                for x in coords {
+                    for y in coords {
+                        assert_eq!(
+                            bounds.contains(rv(x, y)),
+                            (lo..=hi).contains(&x) && (!hi..=!lo).contains(&y),
+                            "lo={lo}, hi={hi}, x={x}, y={y}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
