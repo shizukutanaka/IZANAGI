@@ -1056,15 +1056,20 @@ impl SoftBody {
                 continue;
             }
             let err = len - muscle.actuated_rest();
-            if err == Fixed::ZERO {
+            let ratio = err.div(len);
+            if ratio == Fixed::ZERO {
                 continue;
             }
-            corrected = true;
-            let mut correction = delta.scale(err.div(len));
+            let mut correction = delta.scale(ratio);
             if muscle.stiffness != Fixed::ONE {
                 correction = correction.scale(muscle.stiffness);
             }
             let correction = correction.scale(Fixed::from_ratio(1, 2));
+            // A nonzero length error can still round to zero displacement.
+            if correction == Vec2::ZERO {
+                continue;
+            }
+            corrected = true;
             if pinned_a {
                 self.pos[ib] = self.pos[ib] - correction.scale(Fixed::from_int(2));
             } else if pinned_b {
@@ -1285,6 +1290,43 @@ mod tests {
         body.muscles_mut()[1].stiffness = f(1, 2);
         body.step(Vec2::ZERO, Fixed::ONE, 4);
         assert!(body.positions()[2].x < f(7, 2));
+    }
+
+    #[test]
+    fn relaxation_preserves_the_first_representable_ratio_in_both_directions() {
+        let len = Fixed::from_int(2);
+        for error in [-2, -1, 0, 1, 2] {
+            let mut body = SoftBody::new(&[v(0, 0), v(2, 0)]);
+            assert!(body.add_muscle(0, 1, len - Fixed::from_raw(error)));
+            let expected = Fixed::from_raw(error / 2);
+            assert_eq!(body.relax_muscles(), expected != Fixed::ZERO);
+            assert_eq!(body.positions()[0].x, expected);
+            assert_eq!(body.positions()[1].x, len - expected);
+        }
+    }
+
+    #[test]
+    fn convergence_uses_the_rounded_displacement_not_the_length_error() {
+        let unit = Fixed::from_raw(1);
+        let mut body = SoftBody::new(&[v(0, 0), v(1, 0)]);
+        assert!(body.add_muscle(0, 1, Fixed::ONE - unit));
+        body.pin(0);
+
+        // Half a positive quantum floors to zero before the pinned-end doubling.
+        let before = body.clone();
+        let mut passes = 0;
+        body.solve_constraints(8, |_| {
+            passes += 1;
+            false
+        });
+        assert_eq!(passes, 2);
+        assert_eq!(body, before);
+
+        // Half a negative quantum floors to -1, so this correction must survive.
+        body.muscles_mut()[0].rest = Fixed::ONE + unit;
+        assert!(body.relax_muscles());
+        assert_eq!(body.positions()[1].x, Fixed::ONE + Fixed::from_raw(2));
+        assert!(!body.relax_muscles());
     }
 
     #[test]
