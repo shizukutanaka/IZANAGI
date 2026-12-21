@@ -161,16 +161,6 @@ impl CollisionCircle {
         self.center
     }
 
-    fn penetration_reach(self) -> u32 {
-        // Even a saturated squared distance can penetrate a large circle.
-        if !ContactKind::Penetration.outside(Fixed::MAX, self.radius) {
-            return u32::MAX;
-        }
-        // At radius + 256 raw units, one squared component alone exceeds
-        // radius² by at least one Q16.16 quantum before truncation.
-        self.radius.raw() as u32 + 255
-    }
-
     /// Solid radius.
     pub fn radius(&self) -> Fixed {
         self.radius
@@ -1003,18 +993,20 @@ impl SoftBody {
                     })
                 }
                 CollisionShape::Circle(circle) => {
-                    let reach = circle.penetration_reach();
+                    let reach = penetration_bounds(circle.center, circle.center, circle.radius);
                     self.resolve_penetrations(&mut bounds, circle.friction, |pos| {
-                        let dx = pos.x.raw().abs_diff(circle.center.x.raw());
-                        let dy = pos.y.raw().abs_diff(circle.center.y.raw());
-                        if dx.max(dy) > reach {
+                        if !reach.contains(pos) {
                             return None;
                         }
                         radial_contact(pos - circle.center, circle.radius, ContactKind::Penetration)
                     })
                 }
                 CollisionShape::Capsule(capsule) => {
+                    let reach = penetration_bounds(capsule.a, capsule.b, capsule.radius);
                     self.resolve_penetrations(&mut bounds, capsule.friction, |pos| {
+                        if !reach.contains(pos) {
+                            return None;
+                        }
                         capsule_contact(capsule, pos, ContactKind::Penetration)
                     })
                 }
@@ -1143,6 +1135,10 @@ impl ParticleBounds {
         self.hi = Vec2::max(self.hi, pos);
     }
 
+    fn contains(&self, pos: Vec2) -> bool {
+        pos.x >= self.lo.x && pos.x <= self.hi.x && pos.y >= self.lo.y && pos.y <= self.hi.y
+    }
+
     fn excludes(&self, shape: CollisionShape) -> bool {
         match shape {
             CollisionShape::Plane(plane) => {
@@ -1185,6 +1181,25 @@ impl ContactKind {
             Self::Penetration => radius,
         };
         squared.raw() as i64 * Fixed::ONE.raw() as i64 >= outside * outside
+    }
+}
+
+fn penetration_bounds(a: Vec2, b: Vec2, radius: Fixed) -> ParticleBounds {
+    // Every rounded projection is inside the segment box. A circle uses a == b.
+    // Even a saturated squared distance can penetrate a large radius.
+    if !ContactKind::Penetration.outside(Fixed::MAX, radius) {
+        return ParticleBounds {
+            lo: Vec2::new(Fixed::MIN, Fixed::MIN),
+            hi: Vec2::new(Fixed::MAX, Fixed::MAX),
+        };
+    }
+    // At radius + 256 raw units, one squared component alone exceeds
+    // radius² by at least one Q16.16 quantum before truncation.
+    let pad = radius + Fixed::from_raw(255);
+    let margin = Vec2::new(pad, pad);
+    ParticleBounds {
+        lo: Vec2::min(a, b) - margin,
+        hi: Vec2::max(a, b) + margin,
     }
 }
 
@@ -1969,16 +1984,42 @@ mod tests {
             (rv(i32::MIN, 0), rv(i32::MAX, 0)),
             (rv(i32::MIN, i32::MIN), rv(i32::MAX, i32::MAX)),
         ];
-        let coords = [i32::MIN, -65539, -1, 0, 1, 255, 65538, 65539, i32::MAX];
+        let coords = [
+            i32::MIN,
+            -65539,
+            -256,
+            -255,
+            -1,
+            0,
+            1,
+            255,
+            256,
+            65538,
+            65539,
+            i32::MAX,
+        ];
+        let max_length = Fixed::MAX.sqrt();
         for (start, end) in segments {
             for (a, b) in [(start, end), (end, start)] {
-                for radius in [Fixed::from_raw(1), Fixed::ONE, Fixed::MAX] {
+                for radius in [
+                    Fixed::from_raw(1),
+                    Fixed::ONE,
+                    max_length,
+                    max_length + Fixed::from_raw(1),
+                    Fixed::MAX,
+                ] {
                     let capsule =
                         CollisionCapsule::new(a, b, radius, Fixed::ZERO).expect("capsule");
                     for x in coords {
                         for y in coords {
                             let pos = rv(x, y);
                             let closest = closest_on_segment(capsule, pos);
+                            let mut body = SoftBody::new(&[pos]);
+                            assert_eq!(
+                                body.resolve_shapes(&[capsule]),
+                                (pos - closest).len() < radius,
+                                "{capsule:?}, {pos:?}"
+                            );
                             for kind in [ContactKind::Tactile, ContactKind::Penetration] {
                                 assert_eq!(
                                     capsule_contact(capsule, pos, kind),
