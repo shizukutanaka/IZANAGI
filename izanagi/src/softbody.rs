@@ -707,12 +707,12 @@ impl SoftBody {
 
     /// Centroid, or zero for an empty body.
     pub fn center(&self) -> Vec2 {
-        mean_vec(&self.positions())
+        mean_vec(self.particles.iter().map(|p| p.pos))
     }
 
     /// Mean particle velocity, or zero for an empty body.
     pub fn mean_velocity(&self) -> Vec2 {
-        mean_vec(&self.velocities())
+        mean_vec(self.particles.iter().map(|p| p.vel))
     }
 
     /// Passive strain `(len − rest) / rest` for one muscle.
@@ -730,9 +730,7 @@ impl SoftBody {
     /// Fixed-width sensor vector: centroid x/y, mean velocity x/y, then one
     /// strain per muscle in insertion order.
     pub fn sense(&self) -> Vec<f32> {
-        let center = self.center();
-        let velocity = self.mean_velocity();
-        let mut out = vec![center.x, center.y, velocity.x, velocity.y];
+        let mut out = self.sensor_prefix(4 + self.muscles.len());
         for muscle in &self.muscles {
             out.push(self.strain(muscle));
         }
@@ -777,18 +775,8 @@ impl SoftBody {
         let mut contacts = ParticleContacts::default();
         let (contact_fraction, contact_normal) =
             self.contact_summary_shapes(shapes, Some(&mut contacts));
-        let center = self.center();
-        let velocity = self.mean_velocity();
-        let mut out = Vec::with_capacity(7 + 4 * self.muscles.len());
-        out.extend_from_slice(&[
-            center.x,
-            center.y,
-            velocity.x,
-            velocity.y,
-            contact_fraction,
-            contact_normal.x,
-            contact_normal.y,
-        ]);
+        let mut out = self.sensor_prefix(7 + 4 * self.muscles.len());
+        out.extend_from_slice(&[contact_fraction, contact_normal.x, contact_normal.y]);
         for muscle in &self.muscles {
             let (local_fraction, local_normal) = contacts.muscle_summary(muscle);
             out.push(self.strain(muscle));
@@ -1004,18 +992,17 @@ impl SoftBody {
         }
     }
 
-    fn contact_sensor_vec(&self, contact_fraction: f32, contact_normal: Vec2) -> Vec<f32> {
+    fn sensor_prefix(&self, width: usize) -> Vec<f32> {
         let center = self.center();
         let velocity = self.mean_velocity();
-        let mut out = vec![
-            center.x,
-            center.y,
-            velocity.x,
-            velocity.y,
-            contact_fraction,
-            contact_normal.x,
-            contact_normal.y,
-        ];
+        let mut out = Vec::with_capacity(width);
+        out.extend_from_slice(&[center.x, center.y, velocity.x, velocity.y]);
+        out
+    }
+
+    fn contact_sensor_vec(&self, contact_fraction: f32, contact_normal: Vec2) -> Vec<f32> {
+        let mut out = self.sensor_prefix(7 + self.muscles.len());
+        out.extend_from_slice(&[contact_fraction, contact_normal.x, contact_normal.y]);
         for muscle in &self.muscles {
             out.push(self.strain(muscle));
         }
@@ -1193,15 +1180,16 @@ fn contact_normal(shape: CollisionShape, pos: Vec2) -> Option<Vec2> {
     (delta.len() - radius <= CONTACT_TOLERANCE).then(|| radial_normal(delta))
 }
 
-fn mean_vec(values: &[Vec2]) -> Vec2 {
-    if values.is_empty() {
+fn mean_vec(values: impl ExactSizeIterator<Item = Vec2>) -> Vec2 {
+    let count = values.len();
+    if count == 0 {
         return Vec2::ZERO;
     }
     let mut sum = Vec2::ZERO;
-    for &v in values {
+    for v in values {
         sum += v;
     }
-    sum / values.len() as f32
+    sum / count as f32
 }
 
 #[cfg(test)]
@@ -1379,6 +1367,21 @@ mod tests {
         assert_eq!(body.position(0), Some(Vec2::ZERO));
         body.unpin(0);
         assert!(!body.is_pinned(0));
+    }
+
+    #[test]
+    fn sensor_means_keep_particle_order() {
+        assert_eq!(SoftBody::new(&[]).sense(), [0.0; 4]);
+        // Adding the small term before cancellation would lose it.
+        let mut body = SoftBody::new(&[
+            Vec2::new(1e20, 0.0),
+            Vec2::new(-1e20, 0.0),
+            Vec2::new(3.0, 0.0),
+        ]);
+        body.set_velocity(0, Vec2::new(0.0, -1e20));
+        body.set_velocity(1, Vec2::new(0.0, 1e20));
+        body.set_velocity(2, Vec2::new(0.0, -6.0));
+        assert_eq!(body.sense(), [1.0, 0.0, 0.0, -2.0]);
     }
 
     #[test]

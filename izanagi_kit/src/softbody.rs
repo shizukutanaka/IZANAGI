@@ -515,16 +515,17 @@ impl SoftBody {
 
     /// Centroid of all particles, or zero for an empty body.
     pub fn center(&self) -> Vec2 {
-        mean_vec(&self.pos)
+        mean_vec(self.pos.iter().copied())
     }
 
     /// Mean implicit one-tick velocity over all particles, or zero when empty.
     pub fn mean_velocity(&self) -> Vec2 {
-        let mut velocities = Vec::with_capacity(self.pos.len());
-        for i in 0..self.pos.len() {
-            velocities.push(self.pos[i] - self.prev[i]);
-        }
-        mean_vec(&velocities)
+        mean_vec(
+            self.pos
+                .iter()
+                .zip(&self.prev)
+                .map(|(&pos, &prev)| pos - prev),
+        )
     }
 
     /// Add a muscle between two distinct in-range particles. Returns `false`
@@ -582,9 +583,7 @@ impl SoftBody {
     /// Fixed-width sensor vector consumed by a neural policy: centroid x/y,
     /// mean velocity x/y, then one passive strain per muscle.
     pub fn sense(&self) -> Vec<Fixed> {
-        let center = self.center();
-        let velocity = self.mean_velocity();
-        let mut out = vec![center.x, center.y, velocity.x, velocity.y];
+        let mut out = self.sensor_prefix(4 + self.muscles.len());
         for muscle in &self.muscles {
             out.push(self.strain(muscle));
         }
@@ -642,18 +641,8 @@ impl SoftBody {
         };
         let (contact_fraction, contact_normal) =
             ParticleContacts::summarize(contacts.iter().copied());
-        let center = self.center();
-        let velocity = self.mean_velocity();
-        let mut out = Vec::with_capacity(7 + 4 * self.muscles.len());
-        out.extend_from_slice(&[
-            center.x,
-            center.y,
-            velocity.x,
-            velocity.y,
-            contact_fraction,
-            contact_normal.x,
-            contact_normal.y,
-        ]);
+        let mut out = self.sensor_prefix(7 + 4 * self.muscles.len());
+        out.extend_from_slice(&[contact_fraction, contact_normal.x, contact_normal.y]);
         for muscle in &self.muscles {
             let endpoints =
                 [muscle.a, muscle.b].map(|i| contacts.get(i).copied().unwrap_or_default());
@@ -885,18 +874,17 @@ impl SoftBody {
         (len - muscle.rest).div(muscle.rest)
     }
 
-    fn contact_sensor_vec(&self, contact_fraction: Fixed, contact_normal: Vec2) -> Vec<Fixed> {
+    fn sensor_prefix(&self, width: usize) -> Vec<Fixed> {
         let center = self.center();
         let velocity = self.mean_velocity();
-        let mut out = vec![
-            center.x,
-            center.y,
-            velocity.x,
-            velocity.y,
-            contact_fraction,
-            contact_normal.x,
-            contact_normal.y,
-        ];
+        let mut out = Vec::with_capacity(width);
+        out.extend_from_slice(&[center.x, center.y, velocity.x, velocity.y]);
+        out
+    }
+
+    fn contact_sensor_vec(&self, contact_fraction: Fixed, contact_normal: Vec2) -> Vec<Fixed> {
+        let mut out = self.sensor_prefix(7 + self.muscles.len());
+        out.extend_from_slice(&[contact_fraction, contact_normal.x, contact_normal.y]);
         for muscle in &self.muscles {
             out.push(self.strain(muscle));
         }
@@ -1122,17 +1110,18 @@ fn grid_coord(index: usize, spacing: Fixed) -> Fixed {
     spacing.mul(Fixed::from_int(capped))
 }
 
-fn mean_vec(values: &[Vec2]) -> Vec2 {
-    if values.is_empty() {
+fn mean_vec(values: impl ExactSizeIterator<Item = Vec2>) -> Vec2 {
+    let count = values.len();
+    if count == 0 {
         return Vec2::ZERO;
     }
     let mut x = 0_i128;
     let mut y = 0_i128;
-    for &v in values {
+    for v in values {
         x += v.x.raw() as i128;
         y += v.y.raw() as i128;
     }
-    let count = values.len() as i128;
+    let count = count as i128;
     Vec2::new(
         Fixed::from_raw((x / count) as i32),
         Fixed::from_raw((y / count) as i32),
@@ -1291,6 +1280,21 @@ mod tests {
             Vec2::new(Fixed::MIN, Fixed::ZERO),
         ]);
         assert_eq!(body.center().x.raw(), 715_827_882);
+    }
+
+    #[test]
+    fn mean_velocity_saturates_each_delta_before_wide_accumulation() {
+        let high = Vec2::new(Fixed::MAX, Fixed::MIN);
+        let low = Vec2::new(Fixed::MIN, Fixed::MAX);
+        let mut body = SoftBody::new(&[high, high, low]);
+        body.prev.copy_from_slice(&[low, low, high]);
+        let velocity = body.mean_velocity();
+        assert_eq!(velocity.x.raw(), 715_827_882);
+        assert_eq!(velocity.y.raw(), -715_827_883);
+        assert_eq!(
+            &body.sense_with_shapes(&[])[2..4],
+            &[velocity.x, velocity.y]
+        );
     }
 
     #[test]
