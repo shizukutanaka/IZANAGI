@@ -161,6 +161,16 @@ impl CollisionCircle {
         self.center
     }
 
+    fn penetration_reach(self) -> u32 {
+        // Even a saturated squared distance can penetrate a large circle.
+        if !ContactKind::Penetration.outside(Fixed::MAX, self.radius) {
+            return u32::MAX;
+        }
+        // At radius + 256 raw units, one squared component alone exceeds
+        // radius² by at least one Q16.16 quantum before truncation.
+        self.radius.raw() as u32 + 255
+    }
+
     /// Solid radius.
     pub fn radius(&self) -> Fixed {
         self.radius
@@ -993,7 +1003,13 @@ impl SoftBody {
                     })
                 }
                 CollisionShape::Circle(circle) => {
+                    let reach = circle.penetration_reach();
                     self.resolve_penetrations(&mut bounds, circle.friction, |pos| {
+                        let dx = pos.x.raw().abs_diff(circle.center.x.raw());
+                        let dy = pos.y.raw().abs_diff(circle.center.y.raw());
+                        if dx.max(dy) > reach {
+                            return None;
+                        }
                         radial_contact(pos - circle.center, circle.radius, ContactKind::Penetration)
                     })
                 }
@@ -1782,6 +1798,39 @@ mod tests {
                 assert_eq!(bounds.excludes(shape), excluded);
                 let mut direct = SoftBody::new(&points);
                 assert_eq!(direct.resolve_shapes(&[shape]), !excluded);
+            }
+        }
+    }
+
+    #[test]
+    fn circle_reach_preserves_rounded_and_saturated_penetrations() {
+        let max_length = Fixed::MAX.sqrt();
+        for radius in [
+            Fixed::from_raw(1),
+            Fixed::from_raw(257),
+            Fixed::ONE,
+            max_length,
+            max_length + Fixed::from_raw(1),
+            Fixed::MAX,
+        ] {
+            for center in [Vec2::ZERO, rv(i32::MIN, i32::MAX)] {
+                let circle = CollisionCircle::new(center, radius, Fixed::ZERO).expect("circle");
+                for pos in [
+                    rv(255, 0),
+                    rv(0, -256),
+                    rv(-257, 1),
+                    rv(i32::MAX, i32::MIN),
+                    center + Vec2::new(radius, Fixed::ZERO),
+                    center - Vec2::new(Fixed::ZERO, radius),
+                ] {
+                    let mut body = SoftBody::new(&[pos]);
+                    let expected = (pos - center).len() < radius;
+                    assert_eq!(
+                        body.resolve_shapes(&[circle]),
+                        expected,
+                        "{circle:?} {pos:?}"
+                    );
+                }
             }
         }
     }
