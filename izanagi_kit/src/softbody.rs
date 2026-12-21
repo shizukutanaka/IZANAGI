@@ -1172,14 +1172,18 @@ enum ContactKind {
 }
 
 impl ContactKind {
-    fn outside(self, squared: Fixed, radius: Fixed) -> bool {
+    fn first_excluded(self, radius: Fixed) -> i64 {
         // Fixed::sqrt floors the scaled root. The first excluded raw length
         // is the radius itself for penetration, but beyond tolerance for touch.
         let radius = radius.raw() as i64;
-        let outside = match self {
+        match self {
             Self::Tactile => radius + CONTACT_TOLERANCE.raw() as i64 + 1,
             Self::Penetration => radius,
-        };
+        }
+    }
+
+    fn outside(self, squared: Fixed, radius: Fixed) -> bool {
+        let outside = self.first_excluded(radius);
         squared.raw() as i64 * Fixed::ONE.raw() as i64 >= outside * outside
     }
 }
@@ -1230,10 +1234,34 @@ fn capsule_contact(
     if lo.x == hi.x || lo.y == hi.y {
         return radial_contact(pos - nearest, capsule.radius, kind);
     }
-    if pos != nearest && kind.outside(pos.distance_sq(nearest), capsule.radius) {
+    if pos == nearest {
+        if outside_rail_strip(capsule, pos, kind) {
+            return None;
+        }
+    } else if kind.outside(pos.distance_sq(nearest), capsule.radius) {
         return None;
     }
     radial_contact(pos - closest_on_segment(capsule, pos), capsule.radius, kind)
+}
+
+fn raw_offset(to: Vec2, from: Vec2) -> (i128, i128) {
+    (
+        i128::from(to.x.raw()) - i128::from(from.x.raw()),
+        i128::from(to.y.raw()) - i128::from(from.y.raw()),
+    )
+}
+
+fn outside_rail_strip(capsule: CollisionCapsule, pos: Vec2, kind: ContactKind) -> bool {
+    if !kind.outside(Fixed::MAX, capsule.radius) {
+        return false;
+    }
+    let (sx, sy) = raw_offset(capsule.b, capsule.a);
+    let (px, py) = raw_offset(pos, capsule.a);
+    // An in-range rounded projection differs by at most cutoff + 255 per
+    // axis. The exact point on the line is less than one raw unit farther.
+    // Its cross product with the segment is zero, leaving only the offset.
+    let reach = i128::from(kind.first_excluded(capsule.radius)) + 256;
+    (sx * py - sy * px).abs() > (sx.abs() + sy.abs()) * reach
 }
 
 fn closest_on_segment(capsule: CollisionCapsule, pos: Vec2) -> Vec2 {
@@ -1241,10 +1269,8 @@ fn closest_on_segment(capsule: CollisionCapsule, pos: Vec2) -> Vec2 {
     // do not disappear through Q16.16 `len_sq` rounding.
     let ax = capsule.a.x.raw() as i128;
     let ay = capsule.a.y.raw() as i128;
-    let sx = capsule.b.x.raw() as i128 - ax;
-    let sy = capsule.b.y.raw() as i128 - ay;
-    let px = pos.x.raw() as i128 - ax;
-    let py = pos.y.raw() as i128 - ay;
+    let (sx, sy) = raw_offset(capsule.b, capsule.a);
+    let (px, py) = raw_offset(pos, capsule.a);
     let len_sq = sx * sx + sy * sy;
     let projection = px * sx + py * sy;
     if projection <= 0 {
@@ -1983,6 +2009,7 @@ mod tests {
             (v(-2, 1), v(2, -1)),
             (rv(i32::MIN, 0), rv(i32::MAX, 0)),
             (rv(i32::MIN, i32::MIN), rv(i32::MAX, i32::MAX)),
+            (rv(i32::MIN, i32::MAX), rv(i32::MAX, i32::MIN)),
         ];
         let coords = [
             i32::MIN,
@@ -2032,6 +2059,38 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn diagonal_strip_keeps_quantized_contacts_inside_the_segment_box() {
+        let rail = CollisionCapsule::new(rv(0, 0), rv(1024, 1024), Fixed::from_raw(1), Fixed::ZERO)
+            .expect("rail");
+        for kind in [ContactKind::Penetration, ContactKind::Tactile] {
+            assert!(outside_rail_strip(rail, rv(0, 1024), kind));
+            // Both squared components truncate to zero, even 255 raw units
+            // away from the projected point along each axis.
+            assert!(capsule_contact(rail, rv(257, 767), kind).is_some());
+        }
+        let wider = CollisionCapsule {
+            radius: Fixed::from_raw(255),
+            ..rail
+        };
+        // The projection rounds down to (512, 512); length is one raw
+        // unit past the radius, so this contact is tactile only.
+        let pos = rv(257, 768);
+        assert!(capsule_contact(wider, pos, ContactKind::Tactile).is_some());
+        assert!(capsule_contact(wider, pos, ContactKind::Penetration).is_none());
+    }
+
+    #[test]
+    fn diagonal_strip_uses_the_position_after_the_previous_shape() {
+        let rail = CollisionCapsule::new(v(0, 0), v(8, 8), Fixed::ONE, Fixed::ZERO).expect("rail");
+        let wall = CollisionPlane::new(v(4, 0), v(1, 0), Fixed::ZERO).expect("wall");
+        let mut body = SoftBody::new(&[v(0, 4), v(4, 4)]);
+        body.pin(1);
+        let shapes: [CollisionShape; 2] = [wall.into(), rail.into()];
+        assert!(body.resolve_shapes(&shapes));
+        assert_eq!(body.positions(), &[v(5, 4), v(4, 4)]);
     }
 
     #[test]
