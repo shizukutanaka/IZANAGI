@@ -1039,12 +1039,16 @@ impl DetHash for SoftBody {
     }
 }
 
-fn radial_contact(delta: Vec2, radius: Fixed) -> Option<(Fixed, Vec2)> {
+fn outside_contact(squared: Fixed, radius: Fixed) -> bool {
     // Fixed::sqrt floors the root of the scaled, saturating squared length.
     // floor(sqrt(n)) > limit iff n >= (limit + 1)^2, even at the last quantum.
-    let squared = delta.len_sq();
     let outside = radius.raw() as i64 + CONTACT_TOLERANCE.raw() as i64 + 1;
-    if squared.raw() as i64 * Fixed::ONE.raw() as i64 >= outside * outside {
+    squared.raw() as i64 * Fixed::ONE.raw() as i64 >= outside * outside
+}
+
+fn radial_contact(delta: Vec2, radius: Fixed) -> Option<(Fixed, Vec2)> {
+    let squared = delta.len_sq();
+    if outside_contact(squared, radius) {
         return None;
     }
     let length = squared.sqrt();
@@ -1057,6 +1061,21 @@ fn radial_contact(delta: Vec2, radius: Fixed) -> Option<(Fixed, Vec2)> {
 }
 
 fn capsule_contact(capsule: CollisionCapsule, pos: Vec2) -> Option<(Fixed, Vec2)> {
+    let lo = Vec2::min(capsule.a, capsule.b);
+    let hi = Vec2::max(capsule.a, capsule.b);
+    let nearest = pos.clamp(lo, hi);
+    // For an axis-aligned segment (including a single point) the box is
+    // the segment itself. Otherwise it bounds even the rounded projection.
+    if lo.x == hi.x || lo.y == hi.y {
+        return radial_contact(pos - nearest, capsule.radius);
+    }
+    if pos != nearest && outside_contact(pos.distance_sq(nearest), capsule.radius) {
+        return None;
+    }
+    radial_contact(pos - closest_on_segment(capsule, pos), capsule.radius)
+}
+
+fn closest_on_segment(capsule: CollisionCapsule, pos: Vec2) -> Vec2 {
     // Evaluate the closest-point ratio in raw integer units so short segments
     // do not disappear through Q16.16 `len_sq` rounding.
     let ax = capsule.a.x.raw() as i128;
@@ -1066,22 +1085,17 @@ fn capsule_contact(capsule: CollisionCapsule, pos: Vec2) -> Option<(Fixed, Vec2)
     let px = pos.x.raw() as i128 - ax;
     let py = pos.y.raw() as i128 - ay;
     let len_sq = sx * sx + sy * sy;
-    let closest = if len_sq == 0 {
+    let projection = px * sx + py * sy;
+    if projection <= 0 {
         capsule.a
+    } else if projection >= len_sq {
+        capsule.b
     } else {
-        let projection = px * sx + py * sy;
-        if projection <= 0 {
-            capsule.a
-        } else if projection >= len_sq {
-            capsule.b
-        } else {
-            Vec2::new(
-                Fixed::from_raw((ax + sx * projection / len_sq) as i32),
-                Fixed::from_raw((ay + sy * projection / len_sq) as i32),
-            )
-        }
-    };
-    radial_contact(pos - closest, capsule.radius)
+        Vec2::new(
+            Fixed::from_raw((ax + sx * projection / len_sq) as i32),
+            Fixed::from_raw((ay + sy * projection / len_sq) as i32),
+        )
+    }
 }
 
 fn shape_contact(shape: CollisionShape, pos: Vec2) -> Option<(Fixed, Vec2)> {
@@ -1583,6 +1597,39 @@ mod tests {
         let frictionless = CollisionCapsule::new(v(1, 2), v(5, 2), Fixed::ONE, Fixed::from_int(-2))
             .expect("negative friction clamps");
         assert_eq!(frictionless.friction(), Fixed::ZERO);
+    }
+
+    #[test]
+    fn capsule_bounds_match_full_projection_in_both_directions() {
+        let segments = [
+            (v(0, 0), v(0, 0)),
+            (v(-2, 0), v(2, 0)),
+            (v(0, -2), v(0, 2)),
+            (rv(0, 0), rv(3, 2)),
+            (v(-2, 1), v(2, -1)),
+            (rv(i32::MIN, 0), rv(i32::MAX, 0)),
+            (rv(i32::MIN, i32::MIN), rv(i32::MAX, i32::MAX)),
+        ];
+        let coords = [i32::MIN, -65539, -1, 0, 1, 255, 65538, 65539, i32::MAX];
+        for (start, end) in segments {
+            for (a, b) in [(start, end), (end, start)] {
+                for radius in [Fixed::from_raw(1), Fixed::ONE, Fixed::MAX] {
+                    let capsule =
+                        CollisionCapsule::new(a, b, radius, Fixed::ZERO).expect("capsule");
+                    for x in coords {
+                        for y in coords {
+                            let pos = rv(x, y);
+                            let closest = closest_on_segment(capsule, pos);
+                            assert_eq!(
+                                capsule_contact(capsule, pos),
+                                radial_contact(pos - closest, radius),
+                                "{capsule:?}, {pos:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

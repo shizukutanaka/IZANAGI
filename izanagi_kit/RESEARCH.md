@@ -7889,11 +7889,13 @@ platform、横たわった柱のような有限長の形状を表せなかった
   plane `0` / circle `1` の wire format は変えず、mixed shape の解決順も
   input slice order のまま。既存の plane-only / circle-only contract と
   `(4+m)` / `(7+m)` / `(7+4m)` controller layout は不変。
-- kit では closest-point 計算を raw integer の内積比で行い、短い segment
-  が Q16.16 `len_sq` 丸めで消えないようにしつつ replay deterministic を
-  保つ。engine 側も同じ API を f32 で提供し、両 example は lattice を床
-  と丸い柱だけでなく有限 capsule rail に接触させる。render では center
-  segment と端部 disk を描画する。
+- kit では中心線分を囲む軸平行な矩形への距離を下限として使い、触覚の
+  許容幅を含めても届かない粒子では射影を省く。水平・垂直・長さゼロの
+  線分では、この矩形への最近点がそのまま線分への最近点となる。斜めの
+  線分への射影には raw integer の内積比を使い、短い segment が Q16.16
+  `len_sq` 丸めで消えないようにする。engine 側も同じ API を f32 で提供し、
+  両 example は lattice を床と丸い柱だけでなく有限 capsule rail に接触
+  させる。render では center segment と端部 disk を描画する。
 
 **検証**: radius/friction validation、中間部への垂直投影、端点 clamp
 による endcap 投影、centerline `+x` fallback、coincident endpoints の disk
