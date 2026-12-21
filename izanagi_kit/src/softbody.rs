@@ -853,7 +853,7 @@ impl SoftBody {
         planes: &[CollisionPlane],
     ) {
         self.integrate(accel, damping);
-        self.solve_constraints(iterations, |body| body.resolve_colliders(planes));
+        self.solve_constraints(iterations, |body| body.resolve_shapes(planes));
     }
 
     /// Advance one fixed tick against mixed static collision shapes. Shapes
@@ -972,35 +972,36 @@ impl SoftBody {
         (fraction, normal)
     }
 
-    fn resolve_colliders(&mut self, planes: &[CollisionPlane]) -> bool {
-        let mut corrected = false;
-        for &plane in planes {
-            corrected |= self.resolve_plane(plane);
-        }
-        corrected
-    }
-
-    fn resolve_plane(&mut self, plane: CollisionPlane) -> bool {
-        self.resolve_penetrations(plane.friction, |pos| {
-            let signed = (pos - plane.point).dot(plane.normal);
-            (signed < Fixed::ZERO).then_some((signed, plane.normal))
-        })
-    }
-
-    fn resolve_shapes(&mut self, shapes: &[CollisionShape]) -> bool {
+    fn resolve_shapes(&mut self, shapes: &[impl Copy + Into<CollisionShape>]) -> bool {
+        // Avoid an extra particle scan for small environments.
+        let mut bounds = if shapes.len() >= 4 {
+            ParticleBounds::new(&self.pos)
+        } else {
+            None
+        };
         let mut corrected = false;
         for &shape in shapes {
+            let shape = shape.into();
+            if bounds.as_ref().is_some_and(|b| b.excludes(shape)) {
+                continue;
+            }
             corrected |= match shape {
-                CollisionShape::Plane(plane) => self.resolve_plane(plane),
+                CollisionShape::Plane(plane) => {
+                    self.resolve_penetrations(&mut bounds, plane.friction, |pos| {
+                        let signed = (pos - plane.point).dot(plane.normal);
+                        (signed < Fixed::ZERO).then_some((signed, plane.normal))
+                    })
+                }
                 CollisionShape::Circle(circle) => {
-                    self.resolve_penetrations(circle.friction, |pos| {
+                    self.resolve_penetrations(&mut bounds, circle.friction, |pos| {
                         radial_contact(pos - circle.center, circle.radius, ContactKind::Penetration)
                     })
                 }
-                CollisionShape::Capsule(capsule) => self
-                    .resolve_penetrations(capsule.friction, |pos| {
+                CollisionShape::Capsule(capsule) => {
+                    self.resolve_penetrations(&mut bounds, capsule.friction, |pos| {
                         capsule_contact(capsule, pos, ContactKind::Penetration)
-                    }),
+                    })
+                }
             };
         }
         corrected
@@ -1008,6 +1009,7 @@ impl SoftBody {
 
     fn resolve_penetrations(
         &mut self,
+        bounds: &mut Option<ParticleBounds>,
         friction: Fixed,
         contact: impl Fn(Vec2) -> Option<(Fixed, Vec2)>,
     ) -> bool {
@@ -1018,6 +1020,10 @@ impl SoftBody {
             }
             if let Some((signed, normal)) = contact(self.pos[i]) {
                 self.resolve_contact(i, signed, normal, friction);
+                // This projection can move a particle into a later shape.
+                if let Some(bounds) = bounds {
+                    bounds.include(self.pos[i]);
+                }
                 corrected = true;
             }
         }
@@ -1094,6 +1100,55 @@ impl DetHash for SoftBody {
         h.write_u64(self.muscles.len() as u64);
         for muscle in &self.muscles {
             muscle.det_hash(h);
+        }
+    }
+}
+
+struct ParticleBounds {
+    lo: Vec2,
+    hi: Vec2,
+}
+
+impl ParticleBounds {
+    fn new(points: &[Vec2]) -> Option<Self> {
+        let (&first, rest) = points.split_first()?;
+        let mut bounds = Self {
+            lo: first,
+            hi: first,
+        };
+        for &pos in rest {
+            bounds.include(pos);
+        }
+        Some(bounds)
+    }
+
+    fn include(&mut self, pos: Vec2) {
+        self.lo = Vec2::min(self.lo, pos);
+        self.hi = Vec2::max(self.hi, pos);
+    }
+
+    fn excludes(&self, shape: CollisionShape) -> bool {
+        match shape {
+            CollisionShape::Plane(plane) => {
+                // The corner minimizing signed distance is the deepest point.
+                let extreme = |normal, lo, hi| if normal < Fixed::ZERO { hi } else { lo };
+                let corner = Vec2::new(
+                    extreme(plane.normal.x, self.lo.x, self.hi.x),
+                    extreme(plane.normal.y, self.lo.y, self.hi.y),
+                );
+                (corner - plane.point).dot(plane.normal) >= Fixed::ZERO
+            }
+            CollisionShape::Circle(circle) => {
+                let nearest = circle.center.clamp(self.lo, self.hi);
+                ContactKind::Penetration.outside(nearest.distance_sq(circle.center), circle.radius)
+            }
+            CollisionShape::Capsule(capsule) => {
+                // The segment box contains every rounded closest point.
+                let lo = Vec2::min(capsule.a, capsule.b);
+                let hi = Vec2::max(capsule.a, capsule.b);
+                let gap = Vec2::max(Vec2::ZERO, Vec2::max(lo - self.hi, self.lo - hi));
+                ContactKind::Penetration.outside(gap.len_sq(), capsule.radius)
+            }
         }
     }
 }
@@ -1340,7 +1395,7 @@ mod tests {
         let mut expected = initial.clone();
         for iterations in 0..=5 {
             let previous = expected.clone();
-            expected.resolve_colliders(&planes);
+            expected.resolve_shapes(&planes);
             assert_ne!(expected, previous);
             let mut body = initial.clone();
             body.step_with_colliders(Vec2::ZERO, Fixed::ONE, iterations, &planes);
@@ -1670,6 +1725,65 @@ mod tests {
             velocity.x > Fixed::ZERO,
             "friction removed all tangent motion"
         );
+    }
+
+    #[test]
+    fn particle_bounds_expand_after_each_projection_in_shape_order() {
+        let wall = CollisionPlane::new(v(4, 0), v(1, 0), Fixed::ZERO).expect("wall");
+        let post = CollisionCircle::new(v(4, 0), Fixed::from_int(2), Fixed::ZERO).expect("post");
+        let rail = CollisionCapsule::new(v(6, -1), v(6, 1), Fixed::from_int(2), Fixed::ZERO)
+            .expect("rail");
+        let stop = CollisionPlane::new(v(7, 0), v(-1, 0), f(1, 2)).expect("stop");
+        let shapes: [CollisionShape; 4] = [wall.into(), post.into(), rail.into(), stop.into()];
+        let mut body = SoftBody::new(&[Vec2::ZERO, v(-1, -1)]);
+        body.pin(1);
+        let mut expected = body.clone();
+        // Individual calls bypass the bounds check. Each shape moves the
+        // particle into the next one, outside the original particle box.
+        for (shape, x) in shapes.iter().zip([4, 6, 8, 7]) {
+            assert!(expected.resolve_shapes(std::slice::from_ref(shape)));
+            assert_eq!(expected.positions()[0], v(x, 0));
+        }
+        assert!(body.resolve_shapes(&shapes));
+        assert_eq!(body, expected);
+    }
+
+    #[test]
+    fn plane_bounds_use_the_deepest_corner_for_each_normal() {
+        let points = [v(-2, -2), v(-2, 2), v(2, -2), v(2, 2)];
+        let bounds = ParticleBounds::new(&points).expect("nonempty");
+        for normal in points {
+            for offset in [-3, -2, -1, 0] {
+                let point = normal.scale(f(offset, 2));
+                let plane = CollisionPlane::new(point, normal, Fixed::ZERO).expect("slope");
+                let mut direct = SoftBody::new(&points);
+                assert_eq!(
+                    bounds.excludes(plane.into()),
+                    !direct.resolve_shapes(&[plane])
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn particle_bounds_respect_quantized_and_saturated_distances() {
+        let points = [Vec2::ZERO, v(-2, -1)];
+        let bounds = ParticleBounds::new(&points).expect("nonempty");
+        for (center, radius, excluded) in [
+            (rv(255, 0), Fixed::from_raw(1), false),
+            (rv(256, 0), Fixed::from_raw(1), true),
+            (v(200, 0), Fixed::from_int(190), false),
+            (v(200, 0), Fixed::ONE, true),
+        ] {
+            let post = CollisionCircle::new(center, radius, Fixed::ZERO).expect("post");
+            let rail =
+                CollisionCapsule::new(center + v(2, 1), center, radius, Fixed::ZERO).expect("rail");
+            for shape in [CollisionShape::from(post), rail.into()] {
+                assert_eq!(bounds.excludes(shape), excluded);
+                let mut direct = SoftBody::new(&points);
+                assert_eq!(direct.resolve_shapes(&[shape]), !excluded);
+            }
+        }
     }
 
     #[test]
