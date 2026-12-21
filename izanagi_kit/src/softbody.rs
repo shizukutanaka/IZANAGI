@@ -393,7 +393,7 @@ impl ParticleContacts {
         hits
     }
 
-    fn summarize(particles: impl IntoIterator<Item = Self>) -> (Fixed, Vec2) {
+    fn summarize(particles: impl IntoIterator<Item = Self>) -> Option<(Fixed, Vec2)> {
         let mut count = 0_i128;
         let mut contacting = 0_i128;
         let mut total = Self::default();
@@ -407,7 +407,7 @@ impl ParticleContacts {
             }
         }
         if total.touches == 0 {
-            return (Fixed::ZERO, Vec2::ZERO);
+            return None;
         }
         let fraction = Fixed::from_raw((contacting * Fixed::ONE.raw() as i128 / count) as i32);
         // Each hit contributes one i32 per axis, so up to u32::MAX hits
@@ -420,10 +420,10 @@ impl ParticleContacts {
             };
             Fixed::from_raw(raw)
         };
-        (
+        Some((
             fraction,
             Vec2::new(mean(total.normal_x), mean(total.normal_y)),
-        )
+        ))
     }
 }
 
@@ -623,7 +623,8 @@ impl SoftBody {
             self.pos
                 .iter()
                 .map(|&pos| ParticleContacts::at(pos, shapes)),
-        );
+        )
+        .unwrap_or_default();
         self.contact_sensor_vec(contact_fraction, contact_normal)
     }
 
@@ -648,18 +649,34 @@ impl SoftBody {
                 .map(|&pos| ParticleContacts::at(pos, shapes))
                 .collect()
         };
-        let (contact_fraction, contact_normal) =
-            ParticleContacts::summarize(contacts.iter().copied());
         let mut out = self.sensor_prefix(7 + 4 * self.muscles.len());
+        // A nonzero contact fraction can round to zero on a large body.
+        let Some((contact_fraction, contact_normal)) =
+            ParticleContacts::summarize(contacts.iter().copied())
+        else {
+            out.extend_from_slice(&[Fixed::ZERO; 3]);
+            for muscle in &self.muscles {
+                out.extend_from_slice(&[
+                    self.strain(muscle),
+                    Fixed::ZERO,
+                    Fixed::ZERO,
+                    Fixed::ZERO,
+                ]);
+            }
+            return out;
+        };
         out.extend_from_slice(&[contact_fraction, contact_normal.x, contact_normal.y]);
         for muscle in &self.muscles {
             let endpoints =
                 [muscle.a, muscle.b].map(|i| contacts.get(i).copied().unwrap_or_default());
-            let (local_fraction, local_normal) = ParticleContacts::summarize(endpoints);
-            out.push(self.strain(muscle));
-            out.push(local_fraction);
-            out.push(local_normal.x);
-            out.push(local_normal.y);
+            let (local_fraction, local_normal) =
+                ParticleContacts::summarize(endpoints).unwrap_or_default();
+            out.extend_from_slice(&[
+                self.strain(muscle),
+                local_fraction,
+                local_normal.x,
+                local_normal.y,
+            ]);
         }
         out
     }
@@ -1976,11 +1993,35 @@ mod tests {
                 touches,
             };
             let (fraction, normal) =
-                ParticleContacts::summarize([hits, ParticleContacts::default()]);
+                ParticleContacts::summarize([hits, ParticleContacts::default()])
+                    .expect("nonempty hits");
             assert_eq!(fraction, f(1, 2));
             assert_eq!(normal.x.raw() as i128, hits.normal_x / touches);
             assert_eq!(normal.y.raw() as i128, hits.normal_y / touches);
         }
+    }
+
+    #[test]
+    fn local_touch_survives_a_global_fraction_rounded_to_zero() {
+        let mut body = SoftBody::new(&vec![v(0, 2); 65_537]);
+        body.set_position(0, Vec2::ZERO);
+        assert!(body.add_muscle(0, 1, Fixed::ONE));
+        let floor = CollisionPlane::new(Vec2::ZERO, v(0, 1), Fixed::ZERO).expect("floor");
+        let shapes = [CollisionShape::from(floor)];
+        let touching = body.sense_with_muscle_contacts(&shapes);
+        assert_eq!(touching[4], Fixed::ZERO);
+        assert_eq!(
+            &touching[7..],
+            &[Fixed::ONE, f(1, 2), Fixed::ZERO, Fixed::ONE]
+        );
+
+        body.set_position(0, v(0, 4));
+        let airborne = body.sense_with_muscle_contacts(&shapes);
+        assert_eq!(airborne, body.sense_with_muscle_contacts(&[]));
+        assert_eq!(
+            &airborne[7..],
+            &[Fixed::ONE, Fixed::ZERO, Fixed::ZERO, Fixed::ZERO]
+        );
     }
 
     #[test]
