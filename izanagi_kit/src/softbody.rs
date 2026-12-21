@@ -381,16 +381,56 @@ struct ParticleContacts {
 }
 
 impl ParticleContacts {
+    fn add(&mut self, normal: Vec2) {
+        self.normal_x += normal.x.raw() as i128;
+        self.normal_y += normal.y.raw() as i128;
+        self.touches += 1;
+    }
+
     fn at(pos: Vec2, shapes: &[CollisionShape]) -> Self {
         let mut hits = Self::default();
         for &shape in shapes {
             if let Some((_, normal)) = tactile_contact(shape, pos) {
-                hits.normal_x += normal.x.raw() as i128;
-                hits.normal_y += normal.y.raw() as i128;
-                hits.touches += 1;
+                hits.add(normal);
             }
         }
         hits
+    }
+
+    fn distributed(points: &[Vec2], shapes: &[CollisionShape]) -> Vec<Self> {
+        if shapes.is_empty() {
+            return Vec::new();
+        }
+        let Some(bounds) = ParticleBounds::for_shapes(points, shapes.len()) else {
+            return points.iter().map(|&pos| Self::at(pos, shapes)).collect();
+        };
+        // Each particle still sees shapes in input order. Unlike collision
+        // response, sensing never moves particles, including pinned ones.
+        let mut contacts = Vec::new();
+        for &shape in shapes {
+            if bounds.excludes(shape, ContactKind::Tactile) {
+                continue;
+            }
+            if contacts.is_empty() {
+                contacts.resize(points.len(), Self::default());
+            }
+            let reach = match shape {
+                CollisionShape::Plane(_) => None,
+                CollisionShape::Circle(c) => {
+                    Some(ContactKind::Tactile.bounds(c.center, c.center, c.radius))
+                }
+                CollisionShape::Capsule(c) => Some(ContactKind::Tactile.bounds(c.a, c.b, c.radius)),
+            };
+            for (&pos, hits) in points.iter().zip(&mut contacts) {
+                if reach.as_ref().is_some_and(|b| !b.contains(pos)) {
+                    continue;
+                }
+                if let Some((_, normal)) = tactile_contact(shape, pos) {
+                    hits.add(normal);
+                }
+            }
+        }
+        contacts
     }
 
     fn summarize(particles: impl IntoIterator<Item = Self>) -> Option<(Fixed, Vec2)> {
@@ -641,14 +681,7 @@ impl SoftBody {
         if self.muscles.is_empty() {
             return self.sense_with_shapes(shapes);
         }
-        let contacts: Vec<_> = if shapes.is_empty() {
-            Vec::new()
-        } else {
-            self.pos
-                .iter()
-                .map(|&pos| ParticleContacts::at(pos, shapes))
-                .collect()
-        };
+        let contacts = ParticleContacts::distributed(&self.pos, shapes);
         let mut out = self.sensor_prefix(7 + 4 * self.muscles.len());
         // A nonzero contact fraction can round to zero on a large body.
         let Some((contact_fraction, contact_normal)) =
@@ -973,16 +1006,14 @@ impl SoftBody {
     }
 
     fn resolve_shapes(&mut self, shapes: &[impl Copy + Into<CollisionShape>]) -> bool {
-        // Avoid an extra particle scan for small environments.
-        let mut bounds = if shapes.len() >= 4 {
-            ParticleBounds::new(&self.pos)
-        } else {
-            None
-        };
+        let mut bounds = ParticleBounds::for_shapes(&self.pos, shapes.len());
         let mut corrected = false;
         for &shape in shapes {
             let shape = shape.into();
-            if bounds.as_ref().is_some_and(|b| b.excludes(shape)) {
+            if bounds
+                .as_ref()
+                .is_some_and(|b| b.excludes(shape, ContactKind::Penetration))
+            {
                 continue;
             }
             corrected |= match shape {
@@ -993,7 +1024,11 @@ impl SoftBody {
                     })
                 }
                 CollisionShape::Circle(circle) => {
-                    let reach = penetration_bounds(circle.center, circle.center, circle.radius);
+                    let reach = ContactKind::Penetration.bounds(
+                        circle.center,
+                        circle.center,
+                        circle.radius,
+                    );
                     self.resolve_penetrations(&mut bounds, circle.friction, |pos| {
                         if !reach.contains(pos) {
                             return None;
@@ -1002,7 +1037,8 @@ impl SoftBody {
                     })
                 }
                 CollisionShape::Capsule(capsule) => {
-                    let reach = penetration_bounds(capsule.a, capsule.b, capsule.radius);
+                    let reach =
+                        ContactKind::Penetration.bounds(capsule.a, capsule.b, capsule.radius);
                     self.resolve_penetrations(&mut bounds, capsule.friction, |pos| {
                         if !reach.contains(pos) {
                             return None;
@@ -1118,6 +1154,14 @@ struct ParticleBounds {
 }
 
 impl ParticleBounds {
+    fn for_shapes(points: &[Vec2], shape_count: usize) -> Option<Self> {
+        // Avoid an extra particle scan for small environments.
+        if shape_count < 4 {
+            return None;
+        }
+        Self::new(points)
+    }
+
     fn new(points: &[Vec2]) -> Option<Self> {
         let (&first, rest) = points.split_first()?;
         let mut bounds = Self {
@@ -1139,7 +1183,7 @@ impl ParticleBounds {
         pos.x >= self.lo.x && pos.x <= self.hi.x && pos.y >= self.lo.y && pos.y <= self.hi.y
     }
 
-    fn excludes(&self, shape: CollisionShape) -> bool {
+    fn excludes(&self, shape: CollisionShape, kind: ContactKind) -> bool {
         match shape {
             CollisionShape::Plane(plane) => {
                 // The corner minimizing signed distance is the deepest point.
@@ -1148,18 +1192,22 @@ impl ParticleBounds {
                     extreme(plane.normal.x, self.lo.x, self.hi.x),
                     extreme(plane.normal.y, self.lo.y, self.hi.y),
                 );
-                (corner - plane.point).dot(plane.normal) >= Fixed::ZERO
+                let signed = (corner - plane.point).dot(plane.normal);
+                match kind {
+                    ContactKind::Penetration => signed >= Fixed::ZERO,
+                    ContactKind::Tactile => signed > CONTACT_TOLERANCE,
+                }
             }
             CollisionShape::Circle(circle) => {
                 let nearest = circle.center.clamp(self.lo, self.hi);
-                ContactKind::Penetration.outside(nearest.distance_sq(circle.center), circle.radius)
+                kind.outside(nearest.distance_sq(circle.center), circle.radius)
             }
             CollisionShape::Capsule(capsule) => {
                 // The segment box contains every rounded closest point.
                 let lo = Vec2::min(capsule.a, capsule.b);
                 let hi = Vec2::max(capsule.a, capsule.b);
                 let gap = Vec2::max(Vec2::ZERO, Vec2::max(lo - self.hi, self.lo - hi));
-                ContactKind::Penetration.outside(gap.len_sq(), capsule.radius)
+                kind.outside(gap.len_sq(), capsule.radius)
             }
         }
     }
@@ -1186,24 +1234,24 @@ impl ContactKind {
         let outside = self.first_excluded(radius);
         squared.raw() as i64 * Fixed::ONE.raw() as i64 >= outside * outside
     }
-}
 
-fn penetration_bounds(a: Vec2, b: Vec2, radius: Fixed) -> ParticleBounds {
-    // Every rounded projection is inside the segment box. A circle uses a == b.
-    // Even a saturated squared distance can penetrate a large radius.
-    if !ContactKind::Penetration.outside(Fixed::MAX, radius) {
-        return ParticleBounds {
-            lo: Vec2::new(Fixed::MIN, Fixed::MIN),
-            hi: Vec2::new(Fixed::MAX, Fixed::MAX),
-        };
-    }
-    // At radius + 256 raw units, one squared component alone exceeds
-    // radius² by at least one Q16.16 quantum before truncation.
-    let pad = radius + Fixed::from_raw(255);
-    let margin = Vec2::new(pad, pad);
-    ParticleBounds {
-        lo: Vec2::min(a, b) - margin,
-        hi: Vec2::max(a, b) + margin,
+    fn bounds(self, a: Vec2, b: Vec2, radius: Fixed) -> ParticleBounds {
+        // Every rounded projection is inside the segment box. A circle uses a == b.
+        // Even a saturated squared distance can count as a contact.
+        if !self.outside(Fixed::MAX, radius) {
+            return ParticleBounds {
+                lo: Vec2::new(Fixed::MIN, Fixed::MIN),
+                hi: Vec2::new(Fixed::MAX, Fixed::MAX),
+            };
+        }
+        // At cutoff + 256 raw units, one squared component alone exceeds
+        // cutoff² by at least one Q16.16 quantum before truncation.
+        let pad = Fixed::from_raw((self.first_excluded(radius) + 255) as i32);
+        let margin = Vec2::new(pad, pad);
+        ParticleBounds {
+            lo: Vec2::min(a, b) - margin,
+            hi: Vec2::max(a, b) + margin,
+        }
     }
 }
 
@@ -1815,7 +1863,7 @@ mod tests {
                 let plane = CollisionPlane::new(point, normal, Fixed::ZERO).expect("slope");
                 let mut direct = SoftBody::new(&points);
                 assert_eq!(
-                    bounds.excludes(plane.into()),
+                    bounds.excludes(plane.into(), ContactKind::Penetration),
                     !direct.resolve_shapes(&[plane])
                 );
             }
@@ -1836,7 +1884,7 @@ mod tests {
             let rail =
                 CollisionCapsule::new(center + v(2, 1), center, radius, Fixed::ZERO).expect("rail");
             for shape in [CollisionShape::from(post), rail.into()] {
-                assert_eq!(bounds.excludes(shape), excluded);
+                assert_eq!(bounds.excludes(shape, ContactKind::Penetration), excluded);
                 let mut direct = SoftBody::new(&points);
                 assert_eq!(direct.resolve_shapes(&[shape]), !excluded);
             }
@@ -2330,6 +2378,39 @@ mod tests {
     }
 
     #[test]
+    fn distributed_bounds_keep_tactile_only_hits_and_skip_distant_shapes() {
+        let points = [Vec2::ZERO, v(0, 2)];
+        let mut body = SoftBody::new(&points);
+        assert!(body.add_muscle(0, 1, Fixed::from_int(2)));
+        body.pin(0);
+        let far = CollisionShape::from(
+            CollisionCircle::new(v(30, 30), Fixed::ONE, Fixed::ZERO).expect("far"),
+        );
+        assert!(ParticleContacts::distributed(&points, &[far; 4]).is_empty());
+        let plane = CollisionPlane::new(rv(-1, 0), v(1, 0), Fixed::ZERO).expect("plane");
+        let center = rv(0, -65538);
+        let post = CollisionCircle::new(center, Fixed::ONE, Fixed::ZERO).expect("post");
+        let rail = CollisionCapsule::new(center, v(1, -2), Fixed::ONE, Fixed::ZERO).expect("rail");
+        let tiny = CollisionCircle::new(rv(255, 0), Fixed::from_raw(1), Fixed::ZERO).expect("tiny");
+        let large = CollisionCircle::new(v(200, 0), Fixed::MAX.sqrt(), Fixed::ZERO).expect("large");
+        for shape in [
+            CollisionShape::from(plane),
+            post.into(),
+            rail.into(),
+            tiny.into(),
+            large.into(),
+        ] {
+            let expected = body.sense_with_muscle_contacts(&[shape]);
+            assert_ne!(expected[8], Fixed::ZERO);
+            assert_eq!(
+                body.sense_with_muscle_contacts(&[far, shape, far, far]),
+                expected,
+                "{shape:?}"
+            );
+        }
+    }
+
+    #[test]
     fn shared_endpoint_contacts_match_separate_particle_pairs() {
         let points = [v(0, 0), v(2, 0), v(8, -5), v(0, 3)];
         let mut body = SoftBody::new(&points);
@@ -2337,7 +2418,7 @@ mod tests {
         let post = CollisionCircle::new(v(1, 2), Fixed::from_int(3), Fixed::ZERO).expect("post");
         let rail =
             CollisionCapsule::new(v(0, -1), v(0, -3), Fixed::ONE, Fixed::ZERO).expect("rail");
-        let shapes: [CollisionShape; 3] = [floor.into(), post.into(), rail.into()];
+        let shapes: [CollisionShape; 4] = [floor.into(), post.into(), rail.into(), post.into()];
         assert_eq!(
             body.sense_with_muscle_contacts(&shapes),
             body.sense_with_shapes(&shapes)
