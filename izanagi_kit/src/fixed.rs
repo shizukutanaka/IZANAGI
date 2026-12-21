@@ -108,6 +108,21 @@ const LN2_RAW: i32 = 45426;
 /// [`Fixed::exp2`].
 const LOG2E_RAW: i32 = 94548;
 
+// Ceiling of sqrt((prefix + 1) * 1024), an upper bound for each bucket.
+const ROOT_SEEDS: [u16; 1024] = {
+    let mut seeds = [0; 1024];
+    let mut prefix = 256;
+    let mut root = 512;
+    while prefix < seeds.len() {
+        while root * root < (prefix + 1) * 1024 {
+            root += 1;
+        }
+        seeds[prefix] = root as u16;
+        prefix += 1;
+    }
+    seeds
+};
+
 /// Floor of the square root of `n` by integer Newton iteration.
 /// (`u64::isqrt` stabilised in 1.84, past this crate's 1.75 MSRV.)
 ///
@@ -117,19 +132,21 @@ pub(crate) fn isqrt_u64(n: u64) -> u64 {
     if n < 2 {
         return n;
     }
-    // 2^shift is strictly above sqrt(n) and at most 2^32, so the first
-    // Newton step always decreases and its division is just a shift.
-    let shift = (u64::BITS - n.leading_zeros()).div_ceil(2);
-    let mut root = ((1_u64 << shift) + (n >> shift)) >> 1;
-    // Averages never undershoot floor(sqrt(n)). Stop at the first
-    // non-decreasing step to avoid oscillating just below a square.
-    loop {
-        let quotient = n / root;
-        if quotient >= root {
-            return root;
-        }
-        root = (root + quotient) >> 1;
-    }
+    // An even shift puts the top ten bits in 256..=1023. Before
+    // truncation, the relative error is < 1/256: bucket width adds
+    // at most sqrt(257/256) - 1, rounding up adds less than 1/512.
+    let shift = n.leading_zeros() & !1;
+    let prefix = (n << shift) >> 54;
+    // The table accounts for 10 of the normalized root's 32 bits.
+    let seed = (u64::from(ROOT_SEEDS[prefix as usize]) << 22) >> (shift / 2);
+    // Newton reduces a positive relative error e to at most e²/2.
+    // Two steps give < 2^-35, less than one unit even for a 32-bit
+    // root. Truncation cannot go below floor(sqrt(n)); starting there
+    // can only oscillate with its successor just below a square.
+    let root = (seed + n / seed) >> 1;
+    let root = (root + n / root) >> 1;
+    // The candidate can be 2^32 for u64::MAX.
+    root - u64::from(u128::from(root) * u128::from(root) > u128::from(n))
 }
 
 /// Round the exact rational `n / d` (with `d > 0`) to the nearest integer,
@@ -1133,6 +1150,14 @@ mod tests {
         }
         for n in 0..=u16::MAX {
             check(u64::from(n));
+        }
+        // Both ends of every normalized bucket at each even shift.
+        for shift in (0..=54).step_by(2) {
+            let mask = (1_u64 << shift) - 1;
+            for prefix in 256_u64..1024 {
+                check(prefix << shift);
+                check((prefix << shift) | mask);
+            }
         }
         for bit in 0..64 {
             let power = 1_u64 << bit;
