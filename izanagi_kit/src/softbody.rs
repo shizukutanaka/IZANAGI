@@ -414,23 +414,33 @@ impl ParticleContacts {
             if contacts.is_empty() {
                 contacts.resize(points.len(), Self::default());
             }
-            let reach = match shape {
-                CollisionShape::Plane(_) => None,
+            match shape {
+                CollisionShape::Plane(_) => {
+                    Self::accumulate(points, &mut contacts, |pos| tactile_contact(shape, pos))
+                }
                 CollisionShape::Circle(c) => {
-                    Some(ContactKind::Tactile.bounds(c.center, c.center, c.radius))
+                    Self::accumulate(points, &mut contacts, circle_query(c, ContactKind::Tactile))
                 }
-                CollisionShape::Capsule(c) => Some(ContactKind::Tactile.bounds(c.a, c.b, c.radius)),
-            };
-            for (&pos, hits) in points.iter().zip(&mut contacts) {
-                if reach.as_ref().is_some_and(|b| !b.contains(pos)) {
-                    continue;
-                }
-                if let Some((_, normal)) = tactile_contact(shape, pos) {
-                    hits.add(normal);
-                }
+                CollisionShape::Capsule(c) => Self::accumulate(
+                    points,
+                    &mut contacts,
+                    capsule_query(c, ContactKind::Tactile),
+                ),
             }
         }
         contacts
+    }
+
+    fn accumulate(
+        points: &[Vec2],
+        contacts: &mut [Self],
+        contact: impl Fn(Vec2) -> Option<(Fixed, Vec2)>,
+    ) {
+        for (&pos, hits) in points.iter().zip(contacts) {
+            if let Some((_, normal)) = contact(pos) {
+                hits.add(normal);
+            }
+        }
     }
 
     fn summarize(particles: impl IntoIterator<Item = Self>) -> Option<(Fixed, Vec2)> {
@@ -1023,29 +1033,16 @@ impl SoftBody {
                         (signed < Fixed::ZERO).then_some((signed, plane.normal))
                     })
                 }
-                CollisionShape::Circle(circle) => {
-                    let reach = ContactKind::Penetration.bounds(
-                        circle.center,
-                        circle.center,
-                        circle.radius,
-                    );
-                    self.resolve_penetrations(&mut bounds, circle.friction, |pos| {
-                        if !reach.contains(pos) {
-                            return None;
-                        }
-                        radial_contact(pos - circle.center, circle.radius, ContactKind::Penetration)
-                    })
-                }
-                CollisionShape::Capsule(capsule) => {
-                    let reach =
-                        ContactKind::Penetration.bounds(capsule.a, capsule.b, capsule.radius);
-                    self.resolve_penetrations(&mut bounds, capsule.friction, |pos| {
-                        if !reach.contains(pos) {
-                            return None;
-                        }
-                        capsule_contact(capsule, pos, ContactKind::Penetration)
-                    })
-                }
+                CollisionShape::Circle(circle) => self.resolve_penetrations(
+                    &mut bounds,
+                    circle.friction,
+                    circle_query(circle, ContactKind::Penetration),
+                ),
+                CollisionShape::Capsule(capsule) => self.resolve_penetrations(
+                    &mut bounds,
+                    capsule.friction,
+                    capsule_query(capsule, ContactKind::Penetration),
+                ),
             };
         }
         corrected
@@ -1269,27 +1266,43 @@ fn radial_contact(delta: Vec2, radius: Fixed, kind: ContactKind) -> Option<(Fixe
     Some((length - radius, normal))
 }
 
-fn capsule_contact(
-    capsule: CollisionCapsule,
-    pos: Vec2,
+fn circle_query(
+    circle: CollisionCircle,
     kind: ContactKind,
-) -> Option<(Fixed, Vec2)> {
-    let lo = Vec2::min(capsule.a, capsule.b);
-    let hi = Vec2::max(capsule.a, capsule.b);
-    let nearest = pos.clamp(lo, hi);
-    // For an axis-aligned segment (including a single point) the box is
-    // the segment itself. Otherwise it bounds even the rounded projection.
-    if lo.x == hi.x || lo.y == hi.y {
-        return radial_contact(pos - nearest, capsule.radius, kind);
-    }
-    if pos == nearest {
-        if outside_rail_strip(capsule, pos, kind) {
+) -> impl Fn(Vec2) -> Option<(Fixed, Vec2)> {
+    let reach = kind.bounds(circle.center, circle.center, circle.radius);
+    move |pos| {
+        if !reach.contains(pos) {
             return None;
         }
-    } else if kind.outside(pos.distance_sq(nearest), capsule.radius) {
-        return None;
+        radial_contact(pos - circle.center, circle.radius, kind)
     }
-    radial_contact(pos - closest_on_segment(capsule, pos), capsule.radius, kind)
+}
+
+fn capsule_query(
+    capsule: CollisionCapsule,
+    kind: ContactKind,
+) -> impl Fn(Vec2) -> Option<(Fixed, Vec2)> {
+    let reach = kind.bounds(capsule.a, capsule.b, capsule.radius);
+    let lo = Vec2::min(capsule.a, capsule.b);
+    let hi = Vec2::max(capsule.a, capsule.b);
+    let strip = (lo.x != hi.x && lo.y != hi.y).then(|| RailStrip::new(capsule, kind));
+    move |pos| {
+        if !reach.contains(pos) {
+            return None;
+        }
+        // For an axis-aligned segment (including a single point) the box is
+        // the segment itself. Only diagonal rails need a projection.
+        let nearest = if let Some(strip) = &strip {
+            if strip.excludes(pos) {
+                return None;
+            }
+            closest_on_segment(capsule, pos)
+        } else {
+            pos.clamp(lo, hi)
+        };
+        radial_contact(pos - nearest, capsule.radius, kind)
+    }
 }
 
 fn raw_offset(to: Vec2, from: Vec2) -> (i128, i128) {
@@ -1299,17 +1312,44 @@ fn raw_offset(to: Vec2, from: Vec2) -> (i128, i128) {
     )
 }
 
-fn outside_rail_strip(capsule: CollisionCapsule, pos: Vec2, kind: ContactKind) -> bool {
-    if !kind.outside(Fixed::MAX, capsule.radius) {
-        return false;
+struct RailStrip {
+    sx: i64,
+    sy: i64,
+    offset: i64,
+    limit: u64,
+}
+
+impl RailStrip {
+    fn new(capsule: CollisionCapsule, kind: ContactKind) -> Self {
+        let (sx, sy) = raw_offset(capsule.b, capsule.a);
+        // An in-range rounded projection differs by at most cutoff + 255 per
+        // axis. The exact point on the line is less than one raw unit farther.
+        let limit = if kind.outside(Fixed::MAX, capsule.radius) {
+            let reach = i128::from(kind.first_excluded(capsule.radius)) + 256;
+            // With saturation ruled out, reach < 2^24 and the sum < 2^33.
+            ((sx.abs() + sy.abs()) * reach) as u64
+        } else {
+            u64::MAX
+        };
+        // Expand s × (pos - a) so only the position varies per particle.
+        let offset = sy * i128::from(capsule.a.x.raw()) - sx * i128::from(capsule.a.y.raw());
+        Self {
+            sx: sx as i64,
+            sy: sy as i64,
+            offset: offset as i64,
+            limit,
+        }
     }
-    let (sx, sy) = raw_offset(capsule.b, capsule.a);
-    let (px, py) = raw_offset(pos, capsule.a);
-    // An in-range rounded projection differs by at most cutoff + 255 per
-    // axis. The exact point on the line is less than one raw unit farther.
-    // Its cross product with the segment is zero, leaving only the offset.
-    let reach = i128::from(kind.first_excluded(capsule.radius)) + 256;
-    (sx * py - sy * px).abs() > (sx.abs() + sy.abs()) * reach
+
+    fn excludes(&self, pos: Vec2) -> bool {
+        // Each product fits i64 (a 32-bit magnitude times a signed i32),
+        // but the full cross product can exceed its range. The magnitude
+        // of its signed residue is a lower bound, so wrapping can only
+        // admit an extra candidate for the exact i128 projection.
+        let x = self.sy * i64::from(pos.x.raw());
+        let y = self.sx * i64::from(pos.y.raw());
+        y.wrapping_sub(x).wrapping_add(self.offset).unsigned_abs() > self.limit
+    }
 }
 
 fn closest_on_segment(capsule: CollisionCapsule, pos: Vec2) -> Vec2 {
@@ -1342,7 +1382,7 @@ fn tactile_contact(shape: CollisionShape, pos: Vec2) -> Option<(Fixed, Vec2)> {
         CollisionShape::Circle(circle) => {
             radial_contact(pos - circle.center, circle.radius, ContactKind::Tactile)
         }
-        CollisionShape::Capsule(capsule) => capsule_contact(capsule, pos, ContactKind::Tactile),
+        CollisionShape::Capsule(capsule) => capsule_query(capsule, ContactKind::Tactile)(pos),
     }
 }
 
@@ -2097,7 +2137,7 @@ mod tests {
                             );
                             for kind in [ContactKind::Tactile, ContactKind::Penetration] {
                                 assert_eq!(
-                                    capsule_contact(capsule, pos, kind),
+                                    capsule_query(capsule, kind)(pos),
                                     radial_contact(pos - closest, radius, kind),
                                     "{capsule:?}, {pos:?}"
                                 );
@@ -2110,14 +2150,48 @@ mod tests {
     }
 
     #[test]
+    fn rail_query_keeps_endcaps_and_checks_wrapped_candidates_exactly() {
+        let a = rv(i32::MIN, i32::MIN);
+        let b = rv(i32::MAX, i32::MAX);
+        let far = rv(i32::MIN, i32::MAX);
+        for kind in [ContactKind::Tactile, ContactKind::Penetration] {
+            for (start, end) in [(a, b), (b, a)] {
+                let rail =
+                    CollisionCapsule::new(start, end, Fixed::ONE, Fixed::ZERO).expect("rail");
+                // The exact cross product has magnitude (2^32 - 1)^2, but
+                // its signed residue is small enough to pass the strip.
+                assert!(!RailStrip::new(rail, kind).excludes(far));
+                let query = capsule_query(rail, kind);
+                assert!(query(far).is_none());
+                assert!(query(Vec2::ZERO).is_some());
+                assert!(query(a).is_some());
+                assert!(query(b).is_some());
+            }
+
+            let tip = rv(i32::MAX - 512, i32::MIN + 512);
+            let rail = CollisionCapsule::new(tip, tip + v(-2, 1), Fixed::ONE, Fixed::ZERO)
+                .expect("translated rail");
+            let query = capsule_query(rail, kind);
+            for pos in [
+                tip + rv(256, -256),
+                tip + rv(-65536, -65536),
+                tip + v(-2, 1),
+            ] {
+                let nearest = closest_on_segment(rail, pos);
+                assert_eq!(query(pos), radial_contact(pos - nearest, rail.radius, kind));
+            }
+        }
+    }
+
+    #[test]
     fn diagonal_strip_keeps_quantized_contacts_inside_the_segment_box() {
         let rail = CollisionCapsule::new(rv(0, 0), rv(1024, 1024), Fixed::from_raw(1), Fixed::ZERO)
             .expect("rail");
         for kind in [ContactKind::Penetration, ContactKind::Tactile] {
-            assert!(outside_rail_strip(rail, rv(0, 1024), kind));
+            assert!(RailStrip::new(rail, kind).excludes(rv(0, 1024)));
             // Both squared components truncate to zero, even 255 raw units
             // away from the projected point along each axis.
-            assert!(capsule_contact(rail, rv(257, 767), kind).is_some());
+            assert!(capsule_query(rail, kind)(rv(257, 767)).is_some());
         }
         let wider = CollisionCapsule {
             radius: Fixed::from_raw(255),
@@ -2126,8 +2200,8 @@ mod tests {
         // The projection rounds down to (512, 512); length is one raw
         // unit past the radius, so this contact is tactile only.
         let pos = rv(257, 768);
-        assert!(capsule_contact(wider, pos, ContactKind::Tactile).is_some());
-        assert!(capsule_contact(wider, pos, ContactKind::Penetration).is_none());
+        assert!(capsule_query(wider, ContactKind::Tactile)(pos).is_some());
+        assert!(capsule_query(wider, ContactKind::Penetration)(pos).is_none());
     }
 
     #[test]
