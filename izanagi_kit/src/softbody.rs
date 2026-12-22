@@ -1016,7 +1016,31 @@ impl SoftBody {
     }
 
     fn resolve_shapes(&mut self, shapes: &[impl Copy + Into<CollisionShape>]) -> bool {
-        let mut bounds = ParticleBounds::for_shapes(&self.pos, shapes.len());
+        if shapes.len() < ParticleBounds::MIN_SHAPES {
+            return self.resolve_batch::<true>(shapes, 0..self.pos.len(), None);
+        }
+        // Trim pinned edges once per sweep. Only interior pins need checks
+        // during projection, and pinning cannot change between shapes.
+        let mut movable = (0..self.pos.len()).filter(|&i| !self.pinned[i]);
+        let Some(first) = movable.next() else {
+            return false;
+        };
+        let last = movable.next_back().unwrap_or(first);
+        let particles = first..last + 1;
+        let bounds = ParticleBounds::new(&self.pos[particles.clone()]);
+        if self.pinned[particles.clone()].contains(&true) {
+            self.resolve_batch::<true>(shapes, particles, bounds)
+        } else {
+            self.resolve_batch::<false>(shapes, particles, bounds)
+        }
+    }
+
+    fn resolve_batch<const CHECK_PINS: bool>(
+        &mut self,
+        shapes: &[impl Copy + Into<CollisionShape>],
+        particles: core::ops::Range<usize>,
+        mut bounds: Option<ParticleBounds>,
+    ) -> bool {
         let mut corrected = false;
         for &shape in shapes {
             let shape = shape.into();
@@ -1027,18 +1051,23 @@ impl SoftBody {
                 continue;
             }
             corrected |= match shape {
-                CollisionShape::Plane(plane) => {
-                    self.resolve_penetrations(&mut bounds, plane.friction, |pos| {
+                CollisionShape::Plane(plane) => self.resolve_penetrations::<CHECK_PINS>(
+                    particles.clone(),
+                    &mut bounds,
+                    plane.friction,
+                    |pos| {
                         let signed = (pos - plane.point).dot(plane.normal);
                         (signed < Fixed::ZERO).then_some((signed, plane.normal))
-                    })
-                }
-                CollisionShape::Circle(circle) => self.resolve_penetrations(
+                    },
+                ),
+                CollisionShape::Circle(circle) => self.resolve_penetrations::<CHECK_PINS>(
+                    particles.clone(),
                     &mut bounds,
                     circle.friction,
                     circle_query(circle, ContactKind::Penetration),
                 ),
-                CollisionShape::Capsule(capsule) => self.resolve_penetrations(
+                CollisionShape::Capsule(capsule) => self.resolve_penetrations::<CHECK_PINS>(
+                    particles.clone(),
                     &mut bounds,
                     capsule.friction,
                     capsule_query(capsule, ContactKind::Penetration),
@@ -1048,15 +1077,16 @@ impl SoftBody {
         corrected
     }
 
-    fn resolve_penetrations(
+    fn resolve_penetrations<const CHECK_PINS: bool>(
         &mut self,
+        particles: core::ops::Range<usize>,
         bounds: &mut Option<ParticleBounds>,
         friction: Fixed,
         contact: impl Fn(Vec2) -> Option<(Fixed, Vec2)>,
     ) -> bool {
         let mut corrected = false;
-        for i in 0..self.pos.len() {
-            if self.pinned[i] {
+        for i in particles {
+            if CHECK_PINS && self.pinned[i] {
                 continue;
             }
             if let Some((signed, normal)) = contact(self.pos[i]) {
@@ -1151,9 +1181,11 @@ struct ParticleBounds {
 }
 
 impl ParticleBounds {
+    const MIN_SHAPES: usize = 4;
+
     fn for_shapes(points: &[Vec2], shape_count: usize) -> Option<Self> {
         // Avoid an extra particle scan for small environments.
-        if shape_count < 4 {
+        if shape_count < Self::MIN_SHAPES {
             return None;
         }
         Self::new(points)
@@ -1899,14 +1931,18 @@ mod tests {
         }
     }
 
-    #[test]
-    fn particle_bounds_expand_after_each_projection_in_shape_order() {
+    fn chained_projections() -> [CollisionShape; 4] {
         let wall = CollisionPlane::new(v(4, 0), v(1, 0), Fixed::ZERO).expect("wall");
         let post = CollisionCircle::new(v(4, 0), Fixed::from_int(2), Fixed::ZERO).expect("post");
         let rail = CollisionCapsule::new(v(6, -1), v(6, 1), Fixed::from_int(2), Fixed::ZERO)
             .expect("rail");
         let stop = CollisionPlane::new(v(7, 0), v(-1, 0), f(1, 2)).expect("stop");
-        let shapes: [CollisionShape; 4] = [wall.into(), post.into(), rail.into(), stop.into()];
+        [wall.into(), post.into(), rail.into(), stop.into()]
+    }
+
+    #[test]
+    fn particle_bounds_expand_after_each_projection_in_shape_order() {
+        let shapes = chained_projections();
         let mut body = SoftBody::new(&[Vec2::ZERO, v(-1, -1)]);
         body.pin(1);
         let mut expected = body.clone();
@@ -1918,6 +1954,30 @@ mod tests {
         }
         assert!(body.resolve_shapes(&shapes));
         assert_eq!(body, expected);
+    }
+
+    #[test]
+    fn collision_batch_matches_individual_projections_across_pin_changes() {
+        let shapes = chained_projections();
+        let mut body = SoftBody::new(&[Vec2::ZERO; 5]);
+        for mask in 0..32 {
+            for i in 0..5 {
+                body.set_position(i, v(i as i32 - 4, 0));
+                body.prev[i] = v(0, -1);
+                if mask & (1 << i) == 0 {
+                    body.unpin(i);
+                } else {
+                    body.pin(i);
+                }
+            }
+            let mut expected = body.clone();
+            let mut corrected = false;
+            for shape in &shapes {
+                corrected |= expected.resolve_shapes(std::slice::from_ref(shape));
+            }
+            assert_eq!(body.resolve_shapes(&shapes), corrected, "mask {mask}");
+            assert_eq!(body, expected, "mask {mask}");
+        }
     }
 
     #[test]
