@@ -1029,16 +1029,44 @@ impl SoftBody {
         let particles = first..last + 1;
         let bounds = ParticleBounds::new(&self.pos[particles.clone()]);
         if self.pinned[particles.clone()].contains(&true) {
-            self.resolve_batch::<true>(shapes, particles, bounds)
+            self.resolve_mixed(shapes, particles, bounds)
         } else {
             self.resolve_batch::<false>(shapes, particles, bounds)
         }
     }
 
-    fn resolve_batch<const CHECK_PINS: bool>(
+    // Keep the offset buffer off the stack of the common unpinned path.
+    #[inline(never)]
+    fn resolve_mixed(
         &mut self,
         shapes: &[impl Copy + Into<CollisionShape>],
         particles: core::ops::Range<usize>,
+        bounds: Option<ParticleBounds>,
+    ) -> bool {
+        // For mixed spans, pack movable offsets in particle order once per
+        // sweep. Keep the direct scan for spans too large for byte offsets.
+        const CAPACITY: usize = u8::MAX as usize + 1;
+        if particles.len() > CAPACITY {
+            return self.resolve_batch::<true>(shapes, particles, bounds);
+        }
+        let mut offsets = [0u8; CAPACITY];
+        let first = particles.start;
+        let mut count = 0;
+        for (offset, &pin) in self.pinned[particles].iter().enumerate() {
+            // A pinned entry leaves the slot for the next movable particle.
+            offsets[count] = offset as u8;
+            count += usize::from(!pin);
+        }
+        let indices = offsets[..count]
+            .iter()
+            .map(|&offset| first + usize::from(offset));
+        self.resolve_batch::<false>(shapes, indices, bounds)
+    }
+
+    fn resolve_batch<const CHECK_PINS: bool>(
+        &mut self,
+        shapes: &[impl Copy + Into<CollisionShape>],
+        particles: impl Iterator<Item = usize> + Clone,
         mut bounds: Option<ParticleBounds>,
     ) -> bool {
         let mut corrected = false;
@@ -1079,7 +1107,7 @@ impl SoftBody {
 
     fn resolve_penetrations<const CHECK_PINS: bool>(
         &mut self,
-        particles: core::ops::Range<usize>,
+        particles: impl Iterator<Item = usize>,
         bounds: &mut Option<ParticleBounds>,
         friction: Fixed,
         contact: impl Fn(Vec2) -> Option<(Fixed, Vec2)>,
@@ -1977,6 +2005,30 @@ mod tests {
             }
             assert_eq!(body.resolve_shapes(&shapes), corrected, "mask {mask}");
             assert_eq!(body, expected, "mask {mask}");
+        }
+    }
+
+    #[test]
+    fn mixed_collision_offsets_cover_the_full_byte_range_and_fallback() {
+        let shapes = chained_projections();
+        // The absolute indices do not fit in a byte, even for the short span.
+        let first = 300;
+        for span in [255, 256, 257] {
+            let last = first + span - 1;
+            let mut body = SoftBody::new(&vec![Vec2::ZERO; last + 2]);
+            for i in 0..body.particle_count() {
+                if i < first || i > last || i == first + 1 {
+                    body.pin(i);
+                }
+            }
+            let mut expected = body.clone();
+            for shape in &shapes {
+                assert!(expected.resolve_shapes(std::slice::from_ref(shape)));
+            }
+            assert!(body.resolve_shapes(&shapes));
+            assert_eq!(body.positions()[last], v(7, 0));
+            assert_eq!(body.positions()[first + 1], Vec2::ZERO);
+            assert_eq!(body, expected, "span {span}");
         }
     }
 
