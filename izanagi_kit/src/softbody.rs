@@ -1114,7 +1114,7 @@ impl SoftBody {
                 continue;
             }
             corrected |= match shape {
-                CollisionShape::Plane(plane) => self.resolve_penetrations::<CHECK_PINS>(
+                CollisionShape::Plane(plane) => self.resolve_penetrations::<CHECK_PINS, false>(
                     particles.clone(),
                     &mut bounds,
                     plane.friction,
@@ -1123,15 +1123,17 @@ impl SoftBody {
                         (signed < Fixed::ZERO).then_some((signed, plane.normal))
                     },
                 ),
-                CollisionShape::Circle(circle) => self.resolve_penetrations::<CHECK_PINS>(
+                CollisionShape::Circle(circle) => self.resolve_radial::<CHECK_PINS>(
                     particles.clone(),
                     &mut bounds,
+                    circle.radius,
                     circle.friction,
                     circle_query(circle, ContactKind::Penetration),
                 ),
-                CollisionShape::Capsule(capsule) => self.resolve_penetrations::<CHECK_PINS>(
+                CollisionShape::Capsule(capsule) => self.resolve_radial::<CHECK_PINS>(
                     particles.clone(),
                     &mut bounds,
+                    capsule.radius,
                     capsule.friction,
                     capsule_query(capsule, ContactKind::Penetration),
                 ),
@@ -1140,19 +1142,49 @@ impl SoftBody {
         corrected
     }
 
-    fn resolve_penetrations<const CHECK_PINS: bool>(
+    fn resolve_radial<const CHECK_PINS: bool>(
+        &mut self,
+        particles: impl Iterator<Item = usize>,
+        bounds: &mut Option<ParticleBounds>,
+        radius: Fixed,
+        friction: Fixed,
+        contact: impl Fn(Vec2) -> Option<(Fixed, Vec2)>,
+    ) -> bool {
+        // Only check for repeated states when even a saturated distance
+        // penetrates: these shapes can collapse many particles together.
+        if ContactKind::Penetration.outside(Fixed::MAX, radius) {
+            self.resolve_penetrations::<CHECK_PINS, false>(particles, bounds, friction, contact)
+        } else {
+            self.resolve_penetrations::<CHECK_PINS, true>(particles, bounds, friction, contact)
+        }
+    }
+
+    fn resolve_penetrations<const CHECK_PINS: bool, const REUSE_HITS: bool>(
         &mut self,
         particles: impl Iterator<Item = usize>,
         bounds: &mut Option<ParticleBounds>,
         friction: Fixed,
         contact: impl Fn(Vec2) -> Option<(Fixed, Vec2)>,
     ) -> bool {
+        let mut last_hit = None;
         let mut corrected = false;
         for i in particles {
             if CHECK_PINS && self.pinned[i] {
                 continue;
             }
+            // For this static shape the two Verlet positions fully determine
+            // the response. The previous projection is already in bounds.
+            if let Some((pos, prev, j)) = last_hit {
+                if self.pos[i] == pos && self.prev[i] == prev {
+                    self.pos[i] = self.pos[j];
+                    self.prev[i] = self.prev[j];
+                    continue;
+                }
+            }
             if let Some((signed, normal)) = contact(self.pos[i]) {
+                if REUSE_HITS {
+                    last_hit = Some((self.pos[i], self.prev[i], i));
+                }
                 self.resolve_contact(i, signed, normal, friction);
                 // This projection can move a particle into a later shape.
                 if let Some(bounds) = bounds {
@@ -2109,6 +2141,41 @@ mod tests {
         }
         assert!(body.resolve_shapes(&shapes));
         assert_eq!(body, expected);
+    }
+
+    #[test]
+    fn repeated_radial_hits_match_isolated_particles() {
+        let radius = Fixed::from_int(190);
+        let circle = CollisionCircle::new(Vec2::ZERO, radius, f(1, 2)).expect("circle");
+        let rail = CollisionCapsule::new(v(-300, 0), v(-250, 50), radius, f(1, 3)).expect("rail");
+        let stop = CollisionPlane::new(v(180, 0), v(-1, 0), Fixed::ZERO).expect("stop");
+        let shapes: [CollisionShape; 4] = [circle.into(), stop.into(), rail.into(), circle.into()];
+        for n in [8, 257] {
+            let mut initial = SoftBody::new(&vec![v(1, 0); n]);
+            initial.pin(1);
+            // Same point, different tangential velocity, then a matching pair.
+            initial.prev[3] = v(1, 2);
+            initial.prev[4] = v(1, 2);
+            initial.pos[5] = rv(i32::MIN, i32::MAX);
+            initial.pos[6] = initial.pos[5];
+            for count in 1..=shapes.len() {
+                let mut body = initial.clone();
+                let mut expected = initial.clone();
+                // Each independent particle starts with an empty hit cache.
+                for i in 0..n {
+                    if initial.is_pinned(i) {
+                        continue;
+                    }
+                    let mut single = SoftBody::new(&[initial.pos[i]]);
+                    single.prev[0] = initial.prev[i];
+                    single.resolve_shapes(&shapes[..count]);
+                    expected.pos[i] = single.pos[0];
+                    expected.prev[i] = single.prev[0];
+                }
+                assert!(body.resolve_shapes(&shapes[..count]));
+                assert_eq!(body, expected, "particles={n}, shapes={count}");
+            }
+        }
     }
 
     #[test]
