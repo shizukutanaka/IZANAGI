@@ -7777,6 +7777,12 @@ closed-loop soft-body hash に到達することを確認。
   inward normal velocity を消し、tangential velocity を `1−friction` 倍する。
   restitution は入れない。軟体が床で跳ね続けるより、神経筋制御の可観測な
   下地になる静止接触を優先した。
+- kit の平面・円・カプセル共通の応答では、内向き速度を除いた後の速度が
+  ゼロなら摩擦処理を省く。摩擦ゼロの場合も、速度と法線の各成分の絶対値が
+  それぞれ 2048 以下、2 以下なら、内積は絶対値 8192 以下、接線成分は
+  2048 + 2 × 8192 = 18432 以下で Q16.16 の減算が飽和せず、分解して
+  足し戻しても元の速度と一致する。二乗距離の飽和で法線が大きくなる場合も
+  あるため、範囲外では従来の飽和演算を維持する。
 - kit では Verlet 後と各 muscle relaxation sweep 後に適用し、空 slice は
   旧 `step`/`step_with_policy` と bit-identical。engine 側も同じ contract を
   f32 semi-implicit mass-spring に置き、determinism boundary は変えない。
