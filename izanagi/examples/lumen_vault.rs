@@ -1,9 +1,12 @@
 //! Lumen Vault — collect the two suns and enter the gate when it glows mint.
 //! Run with --play for keyboard input, --terminal for an animated solution,
 //! or no arguments for the same replay without a display.
+//! In play mode, H toggles a shortest path to the nearest remaining sun,
+//! then to the exit. Restarting turns the guide off.
 
 use izanagi::backend::TerminalBackend;
 use izanagi::render3d::{StaticBatch3d, Texture3d, UvMesh3d};
+use izanagi::tilemap::{FlowField, Tilemap};
 use izanagi::{Camera3d, Color, Engine, Mesh3d, Render, Render3d, Result, Transform3d, Vec2, Vec3};
 use std::collections::VecDeque;
 use std::f32::consts::FRAC_PI_2;
@@ -52,6 +55,7 @@ struct Vault {
     player: Pose,
     // A collected sun has no position to render or pick up again.
     suns: Vec<Option<(i32, i32)>>,
+    guide: Option<FlowField>,
 }
 
 impl Vault {
@@ -71,6 +75,7 @@ impl Vault {
                 facing: 0,
             },
             suns,
+            guide: None,
         }
     }
 
@@ -94,12 +99,51 @@ impl Vault {
         MAP[self.player.z as usize][self.player.x as usize] == b'E'
     }
 
+    fn can_enter(&self, tile: u8) -> bool {
+        tile != b'#' && (tile != b'E' || self.gate_open())
+    }
+
+    // Turning and walking reuse the same routes until a pickup changes the goals.
+    fn routes(&self) -> FlowField {
+        let mut map = Tilemap::new(MAP[0].len() as u32, MAP.len() as u32, 1.0);
+        let mut goals: Vec<_> = self.suns.iter().flatten().copied().collect();
+        for (z, row) in MAP.iter().enumerate() {
+            for (x, &tile) in row.iter().enumerate() {
+                if !self.can_enter(tile) {
+                    map.set(x as i32, z as i32, 1);
+                } else if tile == b'E' {
+                    goals.push((x as i32, z as i32));
+                }
+            }
+        }
+        map.flow_field(&goals)
+    }
+
+    fn path(&self) -> impl Iterator<Item = (i32, i32)> + '_ {
+        self.guide
+            .iter()
+            .flat_map(|field| field.path_from(self.player.x, self.player.z))
+    }
+
+    // Face the next tile even on a U-turn so the player sees the destination.
+    fn hint(&self) -> Option<&'static str> {
+        let (x, z) = self.path().nth(1)?;
+        let step = (x - self.player.x, z - self.player.z);
+        let heading = DIRECTIONS.iter().position(|&dir| dir == step)?;
+        Some(match (heading + 4 - self.player.facing) % 4 {
+            0 => "W forward",
+            3 => "A turn left",
+            _ => "D turn right",
+        })
+    }
+
     fn step(&mut self, key: char) {
         let facing = self.player.facing;
         match key {
             'a' => self.player.facing = (facing + 3) % 4,
             'd' => self.player.facing = (facing + 1) % 4,
             'r' => *self = Self::new(),
+            'h' => self.guide = self.guide.is_none().then(|| self.routes()),
             'w' | 's' => {
                 let (dx, dz) = DIRECTIONS[facing];
                 let sign = if key == 'w' { 1 } else { -1 };
@@ -107,12 +151,13 @@ impl Vault {
                 let z = self.player.z + sign * dz;
                 // The outside ring is solid, so a move never leaves the map.
                 let tile = MAP[z as usize][x as usize];
-                if tile == b'#' || (tile == b'E' && !self.gate_open()) {
+                if !self.can_enter(tile) {
                     return;
                 }
-                for sun in &mut self.suns {
-                    if *sun == Some((x, z)) {
-                        *sun = None;
+                if let Some(sun) = self.suns.iter_mut().find(|sun| **sun == Some((x, z))) {
+                    *sun = None;
+                    if self.guide.is_some() {
+                        self.guide = Some(self.routes());
                     }
                 }
                 self.player = Pose { x, z, facing };
@@ -124,6 +169,15 @@ impl Vault {
     fn hud(&self, render: &mut Render) {
         let gold = Color::rgb8(255, 193, 59);
         render.rect(1.0, 1.0, 20.0, 16.0, Color::rgb8(11, 9, 32));
+        for (x, z) in self.path() {
+            render.rect(
+                2.0 + x as f32 * 2.0,
+                2.0 + z as f32 * 2.0,
+                2.0,
+                2.0,
+                Color::rgb8(78, 255, 203),
+            );
+        }
         for (z, row) in MAP.iter().enumerate() {
             for (x, &tile) in row.iter().enumerate() {
                 let color = match tile {
@@ -151,21 +205,53 @@ impl Vault {
             "Collect both gold suns"
         };
         let heading = ["North", "East", "South", "West"][self.player.facing];
-        render.text(
-            0.0,
-            HEIGHT as f32,
-            1.0,
-            gold,
-            format!("LUMEN VAULT    Suns {collected}/{}    {heading}    {goal}", self.suns.len()),
-        );
+        let mut status =
+            format!("LUMEN VAULT    Suns {collected}/{}    {heading}    {goal}", self.suns.len());
+        if let Some(hint) = self.hint() {
+            status.push_str("    ");
+            status.push_str(hint);
+        }
+        render.text(0.0, HEIGHT as f32, 1.0, gold, status);
         render.text(
             0.0,
             HEIGHT as f32,
             1.0,
             Color::WHITE,
-            "W/S move    A/D turn    R restart    Q quit    Enter to confirm",
+            "W/S move    A/D turn    H guide    R restart    Q quit    Enter to confirm",
         );
     }
+}
+
+#[test]
+fn guide_retargets_on_pickup_and_recovers_from_wrong_turns() {
+    let mut game = Vault::new();
+    assert_eq!(game.hint(), None);
+    game.step('h');
+    assert_eq!(game.path().last(), Some((1, 3)));
+    game.step('a');
+    assert_eq!(game.hint(), Some("D turn right"));
+    for _ in 0..32 {
+        if game.escaped() {
+            break;
+        }
+        let target = game.path().last().unwrap();
+        if game.gate_open() {
+            assert_eq!(MAP[target.1 as usize][target.0 as usize], b'E');
+        } else {
+            assert!(game.suns.contains(&Some(target)));
+        }
+        let key = game.hint().unwrap().chars().next().unwrap();
+        game.step(key.to_ascii_lowercase());
+    }
+    assert!(game.escaped());
+    assert_eq!(game.collected(), 2);
+    assert_eq!(game.hint(), None);
+    game.step('r');
+    assert_eq!(game.path().next(), None);
+    game.step('h');
+    assert_eq!(game.path().last(), Some((1, 3)));
+    game.step('h');
+    assert_eq!(game.path().next(), None);
 }
 
 // Generate the palette and tile art once, before the first frame.
@@ -205,6 +291,7 @@ struct Tiles {
     sun: Texture3d,
     fern: Texture3d,
     glint: Texture3d,
+    arrow: Texture3d,
 }
 
 struct Layout<'a> {
@@ -275,6 +362,17 @@ impl Tiles {
             b"....###....",
         ])?;
         let glint = sprite(&[b"..y..", b"..w..", b"ywwwy", b"..w..", b"..y.."])?;
+        let arrow = sprite(&[
+            b"....m....",
+            b"...mmm...",
+            b"..mmwmm..",
+            b".mmwwwmm.",
+            b"mmwwwwwmm",
+            b"gggmwmggg",
+            b"...mwm...",
+            b"...mwm...",
+            b"...ggg...",
+        ])?;
         Ok(Self {
             floor,
             wall,
@@ -282,7 +380,27 @@ impl Tiles {
             sun,
             fern,
             glint,
+            arrow,
         })
+    }
+
+    fn draw_guide(&self, view: &mut Render3d, panel: &UvMesh3d<'_>, game: &Vault) {
+        let mut path = game.path();
+        let Some((mut x, mut z)) = path.next() else {
+            return;
+        };
+        for (next_x, next_z) in path {
+            let dx = (next_x - x) as f32;
+            let dz = (next_z - z) as f32;
+            // Place the arrow inside the next tile so the player sees its tail.
+            let pose = Transform3d {
+                translation: Vec3::new(x as f32 + dx * 0.82, 0.005, z as f32 + dz * 0.82),
+                rotation: Vec3::new(-FRAC_PI_2, (-dx).atan2(-dz), 0.0),
+                scale: Vec3::new(0.42, 0.46, 1.0),
+            };
+            view.draw_textured(panel, pose, &self.arrow);
+            (x, z) = (next_x, next_z);
+        }
     }
 
     fn draw_suns(&self, view: &mut Render3d, game: &Vault, time: f32) {
@@ -440,6 +558,7 @@ fn main() -> Result<()> {
             .expect("valid maze pose");
         view.clear();
         view.draw_static(&layout.surfaces);
+        tiles.draw_guide(&mut view, &panel, &game);
         for &pot in &layout.ferns {
             view.draw_billboard(pot, Vec2::new(0.33, 0.3), &tiles.fern);
         }

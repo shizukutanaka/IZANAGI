@@ -9,6 +9,54 @@
 //! ```
 
 use crate::math::{Rect, Vec2};
+use std::collections::VecDeque;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Step {
+    Unreachable,
+    Goal,
+    North,
+    East,
+    South,
+    West,
+}
+
+/// A snapshot of shortest four-way routes to the nearest goal. Each tile
+/// stores a single step shared by all agents. Rebuild with [Tilemap::flow_field]
+/// when obstacles or goals change.
+pub struct FlowField {
+    cols: i32,
+    rows: i32,
+    steps: Vec<Step>,
+}
+
+impl FlowField {
+    fn index(&self, col: i32, row: i32) -> Option<usize> {
+        if col < 0 || row < 0 || col >= self.cols || row >= self.rows {
+            return None;
+        }
+        Some(row as usize * self.cols as usize + col as usize)
+    }
+
+    /// Walk from (col, row) to a goal, including both endpoints, without
+    /// allocating. A blocked, unreachable or out-of-bounds start yields no
+    /// tiles. Use `path_from(col, row).nth(1)` for just the next move.
+    pub fn path_from(&self, col: i32, row: i32) -> impl Iterator<Item = (i32, i32)> + '_ {
+        let mut next = Some((col, row));
+        std::iter::from_fn(move || {
+            let (x, y) = next.take()?;
+            next = match self.steps[self.index(x, y)?] {
+                Step::Unreachable => return None,
+                Step::Goal => None,
+                Step::North => Some((x, y - 1)),
+                Step::East => Some((x + 1, y)),
+                Step::South => Some((x, y + 1)),
+                Step::West => Some((x - 1, y)),
+            };
+            Some((x, y))
+        })
+    }
+}
 
 /// A flat grid of tile IDs. 0 = empty/air.
 pub struct Tilemap {
@@ -112,6 +160,38 @@ impl Tilemap {
         self.is_solid(c, r)
     }
 
+    /// Route through empty tiles to any of the given (col, row) goals.
+    /// Ignores solid, duplicate and out-of-bounds goals. Equal distances
+    /// favor earlier goals, expanding north, east, south, west from each.
+    /// One breadth-first search builds routes for the entire map.
+    pub fn flow_field(&self, goals: &[(i32, i32)]) -> FlowField {
+        let mut field = FlowField {
+            cols: self.cols as i32,
+            rows: self.rows as i32,
+            steps: vec![Step::Unreachable; self.tiles.len()],
+        };
+        let mut queue = VecDeque::new();
+        let mut visit = |x, y, step, queue: &mut VecDeque<_>| {
+            if let Some(index) = field.index(x, y) {
+                if self.tiles[index] == 0 && field.steps[index] == Step::Unreachable {
+                    field.steps[index] = step;
+                    queue.push_back((x, y));
+                }
+            }
+        };
+        for &(x, y) in goals {
+            visit(x, y, Step::Goal, &mut queue);
+        }
+        while let Some((x, y)) = queue.pop_front() {
+            // Each newly reached neighbor points back toward its parent.
+            visit(x, y - 1, Step::South, &mut queue);
+            visit(x + 1, y, Step::West, &mut queue);
+            visit(x, y + 1, Step::North, &mut queue);
+            visit(x - 1, y, Step::East, &mut queue);
+        }
+        field
+    }
+
     /// Total non-empty tile count.
     pub fn tile_count(&self) -> usize {
         self.tiles.iter().filter(|&&t| t != 0).count()
@@ -174,6 +254,44 @@ mod tests {
         // 1-element vec — `get`/`set` then panicked on their own indexing.
         // The failure must happen here, in the constructor.
         let _ = Tilemap::new(u32::MAX, u32::MAX, 16.0);
+    }
+
+    #[test]
+    fn field_respects_goal_order_and_ignores_invalid_targets() {
+        let mut map = Tilemap::new(5, 2, 16.0);
+        map.set(2, 1, 3);
+        let left = (0, 0);
+        let right = (4, 0);
+        let field = map.flow_field(&[(2, 1), (-1, 0), (5, 0), left, left, right]);
+        assert_eq!(field.path_from(2, 0).collect::<Vec<_>>(), [(2, 0), (1, 0), left]);
+        assert_eq!(field.path_from(3, 0).nth(1), Some(right));
+        assert_eq!(field.path_from(4, 0).collect::<Vec<_>>(), [right]);
+        assert_eq!(field.path_from(2, 1).next(), None);
+        assert_eq!(field.path_from(5, 0).next(), None);
+        assert_eq!(field.path_from(0, -1).next(), None);
+        assert_eq!(map.flow_field(&[right, left]).path_from(2, 0).nth(1), Some((3, 0)));
+    }
+
+    #[test]
+    fn field_detours_without_diagonals_and_snapshots_passability() {
+        let mut map = Tilemap::new(3, 3, 1.0);
+        map.set(1, 1, 1);
+        let goal = [(2, 1)];
+        let field = map.flow_field(&goal);
+        map.fill(1, 0, 1, 3, 1);
+        assert_eq!(
+            field.path_from(0, 1).collect::<Vec<_>>(),
+            [(0, 1), (0, 0), (1, 0), (2, 0), (2, 1)]
+        );
+        assert_eq!(map.flow_field(&goal).path_from(0, 1).next(), None);
+        assert_eq!(map.flow_field(&[]).path_from(2, 1).next(), None);
+        assert_eq!(
+            Tilemap::new(0, 0, 1.0)
+                .flow_field(&goal)
+                .path_from(0, 0)
+                .next(),
+            None
+        );
     }
 
     #[test]
