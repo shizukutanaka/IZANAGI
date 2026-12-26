@@ -1370,13 +1370,17 @@ fn radial_contact(delta: Vec2, radius: Fixed, kind: ContactKind) -> Option<(Fixe
     if kind.outside(squared, radius) {
         return None;
     }
-    let length = squared.sqrt();
-    let normal = if length == Fixed::ZERO {
-        Vec2::new(Fixed::ONE, Fixed::ZERO)
-    } else {
-        Vec2::new(delta.x.div(length), delta.y.div(length))
+    // Keep the saturated case separate so both divisions can use a
+    // constant divisor without approximating the normal with a reciprocal.
+    let contact = |length: Fixed| {
+        let normal = Vec2::new(delta.x.div(length), delta.y.div(length));
+        (length - radius, normal)
     };
-    Some((length - radius, normal))
+    Some(match squared {
+        Fixed::ZERO => (-radius, Vec2::new(Fixed::ONE, Fixed::ZERO)),
+        Fixed::MAX => contact(Fixed::MAX.sqrt()),
+        _ => contact(squared.sqrt()),
+    })
 }
 
 fn circle_query(
@@ -2266,8 +2270,15 @@ mod tests {
 
     #[test]
     fn radial_culling_matches_full_distance_at_contact_boundaries() {
+        // Check both sides of saturation along one axis and along the
+        // diagonal (128² + 128² is one raw unit past Fixed::MAX).
+        let limit = Fixed::MAX.sqrt().raw();
+        let diagonal = Fixed::from_int(128).raw();
         let components = [
             i32::MIN,
+            -limit - 1,
+            -limit,
+            -diagonal,
             -65537,
             -257,
             0,
@@ -2276,6 +2287,10 @@ mod tests {
             256,
             65536,
             1234567,
+            diagonal - 1,
+            diagonal,
+            limit,
+            limit + 1,
             i32::MAX,
         ];
         for x in components {
