@@ -257,6 +257,17 @@ pub enum CollisionShape {
     Capsule(CollisionCapsule),
 }
 
+impl CollisionShape {
+    fn always_penetrates(self) -> bool {
+        let radius = match self {
+            Self::Plane(_) => return false,
+            Self::Circle(c) => c.radius,
+            Self::Capsule(c) => c.radius,
+        };
+        !ContactKind::Penetration.outside(Fixed::MAX, radius)
+    }
+}
+
 impl From<CollisionPlane> for CollisionShape {
     fn from(plane: CollisionPlane) -> CollisionShape {
         CollisionShape::Plane(plane)
@@ -525,6 +536,8 @@ pub struct SoftBody {
     pinned: Vec<bool>,
     muscles: Vec<Muscle>,
 }
+
+const OFFSET_CAPACITY: usize = u8::MAX as usize + 1;
 
 impl SoftBody {
     /// Particles at rest (`previous == current`) and no muscles.
@@ -1065,9 +1078,65 @@ impl SoftBody {
         let bounds = ParticleBounds::new(&self.pos[particles.clone()]);
         if self.pinned[particles.clone()].contains(&true) {
             self.resolve_mixed(shapes, particles, bounds)
+        } else if (2..=OFFSET_CAPACITY).contains(&particles.len())
+            && shapes.len() >= 2 * ParticleBounds::MIN_SHAPES
+            && shapes[shapes.len() / 2 - 1].into().always_penetrates()
+        {
+            // Sample once halfway through a dense sweep, leaving at least
+            // one batch to amortize packing. Already collapsed bodies can
+            // share the entire sweep.
+            let split = if bounds.as_ref().is_some_and(|b| b.lo == b.hi) {
+                0
+            } else {
+                shapes.len() / 2
+            };
+            let (prefix, rest) = shapes.split_at(split);
+            let mut corrected = self.resolve_batch::<false>(prefix, particles.clone(), bounds);
+            corrected |= self.resolve_shared(rest, particles);
+            corrected
         } else {
             self.resolve_batch::<false>(shapes, particles, bounds)
         }
+    }
+
+    #[inline(never)]
+    fn resolve_shared(
+        &mut self,
+        shapes: &[impl Copy + Into<CollisionShape>],
+        particles: core::ops::Range<usize>,
+    ) -> bool {
+        // Static shapes act independently on unpinned particles. Equal
+        // Verlet states stay equal until the next muscle sweep.
+        let first = particles.start;
+        let mut sources = [0u8; OFFSET_CAPACITY];
+        let mut recent = [first; 16];
+        let mut end = first;
+        for (offset, i) in particles.clone().enumerate() {
+            let pos = self.pos[i];
+            // High bits separate distant clusters. A slot collision can
+            // only miss reuse, since both positions must match exactly.
+            let slot = ((pos.x.raw() ^ pos.y.raw()) as u32 >> 28) as usize;
+            let j = recent[slot];
+            if i == first || pos != self.pos[j] || self.prev[i] != self.prev[j] {
+                recent[slot] = end;
+                self.pos[end] = pos;
+                self.prev[end] = self.prev[i];
+                end += 1;
+            }
+            sources[offset] = (recent[slot] - first) as u8;
+        }
+        let bounds = ParticleBounds::new(&self.pos[first..end]);
+        let changed = self.resolve_batch::<false>(shapes, first..end, bounds);
+        if end != particles.end {
+            // Every source is at or before its destination. Expand backwards
+            // even when no shape hit, before any muscle can read the arrays.
+            for (i, &offset) in particles.zip(&sources).rev() {
+                let j = first + usize::from(offset);
+                self.pos[i] = self.pos[j];
+                self.prev[i] = self.prev[j];
+            }
+        }
+        changed
     }
 
     // Keep the offset buffer off the stack of the common unpinned path.
@@ -1080,11 +1149,10 @@ impl SoftBody {
     ) -> bool {
         // For mixed spans, pack movable offsets in particle order once per
         // sweep. Keep the direct scan for spans too large for byte offsets.
-        const CAPACITY: usize = u8::MAX as usize + 1;
-        if particles.len() > CAPACITY {
+        if particles.len() > OFFSET_CAPACITY {
             return self.resolve_batch::<true>(shapes, particles, bounds);
         }
-        let mut offsets = [0u8; CAPACITY];
+        let mut offsets = [0u8; OFFSET_CAPACITY];
         let first = particles.start;
         let mut count = 0;
         for (offset, &pin) in self.pinned[particles].iter().enumerate() {
@@ -2174,6 +2242,64 @@ mod tests {
                 }
                 assert!(body.resolve_shapes(&shapes[..count]));
                 assert_eq!(body, expected, "particles={n}, shapes={count}");
+            }
+        }
+    }
+
+    #[test]
+    fn shared_sweep_restores_order_even_without_a_correction() {
+        let a = v(1, 0);
+        let b = v(-1, 0);
+        let mut body = SoftBody::new(&[a, a, b, a, b, a, v(2, 0), a]);
+        // Same slot and point, different velocity. A later duplicate must
+        // not overwrite its source before all destinations have been read.
+        body.prev[5] = v(1, 2);
+        let before = body.clone();
+        let floor = CollisionPlane::new(v(0, -1), v(0, 1), Fixed::ZERO).expect("floor");
+        assert!(!body.resolve_shared(&[floor], 0..8));
+        assert_eq!(body, before);
+
+        let shapes = chained_projections();
+        let mut expected = before;
+        expected.resolve_shapes(&shapes);
+        assert!(body.resolve_shared(&shapes, 0..8));
+        assert_eq!(body, expected);
+    }
+
+    #[test]
+    fn dense_sweep_matches_one_shape_at_a_time_across_muscle_passes() {
+        let radius = Fixed::from_int(190);
+        let circle = CollisionCircle::new(v(300, 0), radius, f(1, 2)).expect("circle");
+        let rail =
+            CollisionCapsule::new(v(-300, 0), v(-250, 50), radius, Fixed::ZERO).expect("rail");
+        let first = 300;
+        for span in [8, 256, 257] {
+            let last = first + span - 1;
+            for collapsed in [false, true] {
+                let mut body = SoftBody::new(&vec![v(1, 0); last + 2]);
+                for i in 0..first {
+                    body.pin(i);
+                }
+                body.pin(last + 1);
+                if !collapsed {
+                    body.set_position(first + 2, v(-1000, 2));
+                }
+                body.prev[last] = v(1, 2);
+                assert!(body.add_muscle(first, last, Fixed::from_int(2)));
+                let mut expected = body.clone();
+                let mut shapes = [CollisionShape::from(circle); 9];
+                shapes[3] = rail.into();
+                shapes[5..].copy_from_slice(&chained_projections());
+                body.solve_constraints(3, |b| b.resolve_shapes(&shapes));
+                for pass in 0..=3 {
+                    if pass > 0 {
+                        expected.relax_muscles();
+                    }
+                    for shape in &shapes {
+                        expected.resolve_shapes(std::slice::from_ref(shape));
+                    }
+                }
+                assert_eq!(body, expected, "span={span}, collapsed={collapsed}");
             }
         }
     }
