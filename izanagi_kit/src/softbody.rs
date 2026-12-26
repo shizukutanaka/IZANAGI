@@ -1138,9 +1138,20 @@ impl SoftBody {
         if inward_speed < Fixed::ZERO {
             velocity = velocity - normal.scale(inward_speed);
         }
-        let normal_velocity = normal.scale(velocity.dot(normal));
-        let tangential_velocity = velocity - normal_velocity;
-        velocity = normal_velocity + tangential_velocity.scale(Fixed::ONE - friction);
+        // At rest both components vanish. Otherwise, with zero friction the
+        // split and recombination cancel unless the subtraction saturates.
+        // For |v| <= 2048 and |n| <= 2 per axis, |v · n| <= 8192, so each
+        // tangential component is bounded by 2048 + 2 * 8192.
+        let max_abs = |v: Vec2| v.x.raw().unsigned_abs().max(v.y.raw().unsigned_abs());
+        if velocity != Vec2::ZERO
+            && (friction != Fixed::ZERO
+                || max_abs(normal) > Fixed::from_int(2).raw() as u32
+                || max_abs(velocity) > Fixed::from_int(2048).raw() as u32)
+        {
+            let normal_velocity = normal.scale(velocity.dot(normal));
+            let tangential_velocity = velocity - normal_velocity;
+            velocity = normal_velocity + tangential_velocity.scale(Fixed::ONE - friction);
+        }
         self.prev[index] = self.pos[index] - velocity;
     }
 
@@ -1806,6 +1817,52 @@ mod tests {
         let velocity = body.velocity(0).expect("particle exists");
         assert_eq!(velocity.x, Fixed::from_int(2));
         assert_eq!(velocity.y, Fixed::ZERO);
+    }
+
+    #[test]
+    fn contact_response_matches_full_split_at_saturation_boundaries() {
+        let limit = Fixed::from_int(2048).raw();
+        let normals = [
+            v(0, -1),
+            Vec2::new(f(3, 5), f(-4, 5)),
+            v(2, 2),
+            v(-2, 2) - rv(1, 0),
+            // Saturated squared distances can yield oversized radial normals.
+            v(180, 180),
+        ];
+        for (pos, prev) in [
+            (Vec2::ZERO, Vec2::ZERO),
+            (v(0, 1), Vec2::ZERO),
+            (rv(-1, 1), rv(1, -1)),
+            (rv(limit, limit), Vec2::ZERO),
+            (rv(-limit, limit), Vec2::ZERO),
+            (rv(limit + 1, -limit), Vec2::ZERO),
+            (v(-1, 2000), Vec2::ZERO),
+            (v(-1, 30000), Vec2::ZERO),
+            (rv(i32::MIN, i32::MAX), rv(i32::MAX, i32::MIN)),
+        ] {
+            for normal in normals {
+                let signed = f(-1, 3);
+                let projected = pos - normal.scale(signed);
+                let mut velocity = pos - prev;
+                let inward = velocity.dot(normal).min(Fixed::ZERO);
+                velocity = velocity - normal.scale(inward);
+                let normal_part = normal.scale(velocity.dot(normal));
+                let tangent = velocity - normal_part;
+                for friction in [Fixed::ZERO, Fixed::from_raw(1), f(1, 2), Fixed::ONE] {
+                    let mut body = SoftBody::new(&[pos]);
+                    body.prev[0] = prev;
+                    body.resolve_contact(0, signed, normal, friction);
+                    let expected = normal_part + tangent.scale(Fixed::ONE - friction);
+                    assert_eq!(body.pos[0], projected);
+                    assert_eq!(
+                        body.prev[0],
+                        projected - expected,
+                        "{pos:?} {prev:?} {normal:?} {friction:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
