@@ -1268,7 +1268,9 @@ impl ParticleBounds {
                 // The segment box contains every rounded closest point.
                 let lo = Vec2::min(capsule.a, capsule.b);
                 let hi = Vec2::max(capsule.a, capsule.b);
-                let gap = Vec2::max(Vec2::ZERO, Vec2::max(lo - self.hi, self.lo - hi));
+                // Overlap gives a nonpositive difference; otherwise the two
+                // inner endpoints delimit the gap on that axis.
+                let gap = Vec2::max(Vec2::ZERO, Vec2::max(lo, self.lo) - Vec2::min(hi, self.hi));
                 kind.outside(gap.len_sq(), capsule.radius)
             }
         }
@@ -2045,6 +2047,44 @@ mod tests {
                     bounds.excludes(plane.into(), ContactKind::Penetration),
                     !direct.resolve_shapes(&[plane])
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn capsule_box_gap_matches_both_separation_directions() {
+        let endpoints = [
+            rv(i32::MIN, i32::MAX),
+            v(-200, -200),
+            v(-1, 0),
+            rv(-256, 255),
+            Vec2::ZERO,
+            rv(255, 256),
+            v(0, 1),
+            v(200, 200),
+            rv(i32::MAX, i32::MIN),
+        ];
+        let pairs = || {
+            endpoints
+                .into_iter()
+                .flat_map(|a| endpoints.map(|b| (a, b)))
+        };
+        for (a, b) in pairs() {
+            let bounds = ParticleBounds::new(&[a, b]).expect("bounds");
+            for (start, end) in pairs() {
+                let lo = Vec2::min(start, end);
+                let hi = Vec2::max(start, end);
+                let gap = Vec2::max(Vec2::ZERO, Vec2::max(lo - bounds.hi, bounds.lo - hi));
+                for radius in [Fixed::from_raw(1), Fixed::ONE, Fixed::from_int(190)] {
+                    let rail =
+                        CollisionCapsule::new(start, end, radius, Fixed::ZERO).expect("rail");
+                    for kind in [ContactKind::Penetration, ContactKind::Tactile] {
+                        assert_eq!(
+                            bounds.excludes(rail.into(), kind),
+                            kind.outside(gap.dot(gap), radius)
+                        );
+                    }
+                }
             }
         }
     }
