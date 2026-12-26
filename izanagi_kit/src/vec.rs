@@ -49,7 +49,14 @@ impl Vec2 {
     /// vectors but never wraps.
     #[inline]
     pub fn len_sq(self) -> Fixed {
-        self.dot(self)
+        // Round each square as in dot(self), but saturate only once: both
+        // terms are nonnegative and each is at most 2^46 after scaling.
+        let square = |component: Fixed| {
+            let raw = i64::from(component.raw());
+            raw * raw / i64::from(Fixed::ONE.raw())
+        };
+        let sum = square(self.x) + square(self.y);
+        Fixed::from_raw(sum.min(i64::from(i32::MAX)) as i32)
     }
 
     /// Length: `√(x² + y²)`. Uses integer `isqrt` internally; the result is
@@ -562,6 +569,35 @@ mod tests {
     fn test_vec2_len_sq() {
         let v = Vec2::new(fi(3), fi(4));
         assert_eq!(v.len_sq(), fi(25));
+    }
+
+    #[test]
+    fn test_vec2_len_sq_matches_dot_at_rounding_and_saturation_boundaries() {
+        let limit = Fixed::MAX.sqrt().raw();
+        let components = [
+            i32::MIN,
+            -limit - 1,
+            -limit,
+            -65537,
+            -256,
+            -255,
+            -1,
+            0,
+            1,
+            255,
+            256,
+            65537,
+            limit - 1,
+            limit,
+            limit + 1,
+            i32::MAX,
+        ];
+        for x in components {
+            for y in components {
+                let v = Vec2::new(Fixed::from_raw(x), Fixed::from_raw(y));
+                assert_eq!(v.len_sq(), v.dot(v), "{x}, {y}");
+            }
+        }
     }
 
     #[test]
