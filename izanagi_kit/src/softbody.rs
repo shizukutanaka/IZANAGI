@@ -1240,18 +1240,24 @@ impl SoftBody {
             if CHECK_PINS && self.pinned[i] {
                 continue;
             }
-            // For this static shape the two Verlet positions fully determine
-            // the response. The previous projection is already in bounds.
-            if let Some((pos, prev, j)) = last_hit {
-                if self.pos[i] == pos && self.prev[i] == prev {
+            // Equal positions share the normal and projection (already in
+            // bounds), but not necessarily the incoming velocity.
+            if let Some((pos, last_prev, normal, j)) = last_hit {
+                if self.pos[i] == pos {
+                    let prev = self.prev[i];
                     self.pos[i] = self.pos[j];
-                    self.prev[i] = self.prev[j];
+                    if prev == last_prev {
+                        self.prev[i] = self.prev[j];
+                    } else {
+                        self.resolve_velocity(i, pos - prev, normal, friction);
+                        last_hit = Some((pos, prev, normal, i));
+                    }
                     continue;
                 }
             }
             if let Some((signed, normal)) = contact(self.pos[i]) {
                 if REUSE_HITS {
-                    last_hit = Some((self.pos[i], self.prev[i], i));
+                    last_hit = Some((self.pos[i], self.prev[i], normal, i));
                 }
                 self.resolve_contact(i, signed, normal, friction);
                 // This projection can move a particle into a later shape.
@@ -1267,7 +1273,17 @@ impl SoftBody {
     fn resolve_contact(&mut self, index: usize, signed: Fixed, normal: Vec2, friction: Fixed) {
         let velocity_before = self.pos[index] - self.prev[index];
         self.pos[index] = self.pos[index] - normal.scale(signed);
+        self.resolve_velocity(index, velocity_before, normal, friction);
+    }
 
+    #[inline]
+    fn resolve_velocity(
+        &mut self,
+        index: usize,
+        velocity_before: Vec2,
+        normal: Vec2,
+        friction: Fixed,
+    ) {
         let mut velocity = velocity_before;
         let inward_speed = velocity_before.dot(normal);
         if inward_speed < Fixed::ZERO {
@@ -2208,6 +2224,37 @@ mod tests {
             assert_eq!(expected.positions()[0], v(x, 0));
         }
         assert!(body.resolve_shapes(&shapes));
+        assert_eq!(body, expected);
+    }
+
+    #[test]
+    fn coincident_radial_hits_share_geometry_but_keep_distinct_velocities() {
+        let radius = Fixed::from_int(190);
+        let friction = f(1, 2);
+        let circle = CollisionCircle::new(Vec2::ZERO, radius, friction).expect("circle");
+        let query = circle_query(circle, ContactKind::Penetration);
+        let p = v(1, 0);
+        let far = rv(i32::MAX, i32::MIN);
+        let mut body = SoftBody::new(&[p, Vec2::ZERO, p, p, far, far]);
+        body.pin(1);
+        body.prev[2] = v(2, -2);
+        body.prev[3] = body.prev[2];
+        body.prev[5] = rv(i32::MIN, i32::MAX);
+        let mut expected = body.clone();
+        for i in [0, 2, 3, 4, 5] {
+            let (signed, normal) = query(expected.pos[i]).expect("penetration");
+            expected.resolve_contact(i, signed, normal, friction);
+        }
+
+        let queries = core::cell::Cell::new(0);
+        assert!(
+            body.resolve_radial::<true>(0..6, &mut None, radius, friction, |pos| {
+                queries.set(queries.get() + 1);
+                query(pos)
+            })
+        );
+        assert_eq!(queries.get(), 2);
+        assert_ne!(body.prev[0], body.prev[2]);
         assert_eq!(body, expected);
     }
 
