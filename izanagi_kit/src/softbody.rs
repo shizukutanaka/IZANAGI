@@ -1364,7 +1364,7 @@ fn capsule_query(
             if strip.excludes(pos) {
                 return None;
             }
-            closest_on_segment(capsule, pos)
+            strip.closest(capsule, pos)
         } else {
             pos.clamp(lo, hi)
         };
@@ -1412,10 +1412,37 @@ impl RailStrip {
         // Each product fits i64 (a 32-bit magnitude times a signed i32),
         // but the full cross product can exceed its range. The magnitude
         // of its signed residue is a lower bound, so wrapping can only
-        // admit an extra candidate for the exact i128 projection.
+        // admit an extra candidate for the exact projection.
         let x = self.sy * i64::from(pos.x.raw());
         let y = self.sx * i64::from(pos.y.raw());
         y.wrapping_sub(x).wrapping_add(self.offset).unsigned_abs() > self.limit
+    }
+
+    fn closest(&self, capsule: CollisionCapsule, pos: Vec2) -> Vec2 {
+        // RailStrip is only used for diagonals, so the direction is nonzero.
+        // Its common power of two cancels in d * (p · d) / (d · d).
+        let shift = (self.sx | self.sy).trailing_zeros();
+        let dx = self.sx >> shift;
+        let dy = self.sy >> shift;
+        // Each position difference is below 2^32 in magnitude. With both
+        // components below 2^15, the dot is below 2^48 and products below 2^63.
+        if dx.abs().max(dy.abs()) >= 1 << 15 {
+            return closest_on_segment(capsule, pos);
+        }
+        let ax = i64::from(capsule.a.x.raw());
+        let ay = i64::from(capsule.a.y.raw());
+        let dot = (i64::from(pos.x.raw()) - ax) * dx + (i64::from(pos.y.raw()) - ay) * dy;
+        if dot <= 0 {
+            return capsule.a;
+        }
+        if dot >= self.sx * dx + self.sy * dy {
+            return capsule.b;
+        }
+        let denom = dx * dx + dy * dy;
+        Vec2::new(
+            Fixed::from_raw((ax + dx * dot / denom) as i32),
+            Fixed::from_raw((ay + dy * dot / denom) as i32),
+        )
     }
 }
 
@@ -2322,6 +2349,50 @@ mod tests {
                                 );
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reduced_rail_projection_matches_wide_at_scale_and_range_limits() {
+        let min = i32::MIN;
+        let max = i32::MAX;
+        let segments = [
+            (rv(-2, 3), rv(1, 1)),
+            (v(-7, 5), v(7, -5)),
+            (rv(min, min), Vec2::ZERO),
+            (rv(min, min), rv(max - 131071, max - 131071)),
+            (rv(0, 0), rv(32767, -32766)),
+            (rv(0, 0), rv(32768, -32767)),
+            (rv(min, max), rv(max, min)),
+        ];
+        let coords = [
+            min,
+            min + 1,
+            -65537,
+            -3,
+            -1,
+            0,
+            1,
+            3,
+            65537,
+            max - 131072,
+            max,
+        ];
+        for (start, end) in segments {
+            for (a, b) in [(start, end), (end, start)] {
+                let rail = CollisionCapsule::new(a, b, Fixed::ONE, Fixed::ZERO).expect("rail");
+                let strip = RailStrip::new(rail, ContactKind::Penetration);
+                for x in coords {
+                    for y in coords {
+                        let pos = rv(x, y);
+                        assert_eq!(
+                            strip.closest(rail, pos),
+                            closest_on_segment(rail, pos),
+                            "{rail:?}, {pos:?}"
+                        );
                     }
                 }
             }
