@@ -1564,6 +1564,7 @@ fn capsule_projection<const CHECK_STRIP: bool>(
     let lo = Vec2::min(capsule.a, capsule.b);
     let hi = Vec2::max(capsule.a, capsule.b);
     let strip = (lo.x != hi.x && lo.y != hi.y).then(|| RailStrip::new(capsule, kind));
+    let shift = strip.as_ref().and_then(RailStrip::projection_shift);
     move |pos| {
         // For an axis-aligned segment (including a single point) the box is
         // the segment itself. Only diagonal rails need a projection.
@@ -1571,7 +1572,7 @@ fn capsule_projection<const CHECK_STRIP: bool>(
             if CHECK_STRIP && strip.excludes(pos) {
                 return None;
             }
-            strip.closest(capsule, pos)
+            strip.closest(capsule, pos, shift)
         } else {
             pos.clamp(lo, hi)
         };
@@ -1625,17 +1626,25 @@ impl RailStrip {
         y.wrapping_sub(x).wrapping_add(self.offset).unsigned_abs() > self.limit
     }
 
-    fn closest(&self, capsule: CollisionCapsule, pos: Vec2) -> Vec2 {
+    fn projection_shift(&self) -> Option<u32> {
         // RailStrip is only used for diagonals, so the direction is nonzero.
         // Its common power of two cancels in d * (p · d) / (d · d).
-        let shift = (self.sx | self.sy).trailing_zeros();
+        let components = (self.sx.unsigned_abs() | self.sy.unsigned_abs()) as u32;
+        let shift = components.trailing_zeros();
+        let bits = 32 - components.leading_zeros() - shift;
+        // With b <= 20 bits per reduced component, even a 32-bit raw
+        // difference gives |p · d| < 2^53. Only interior points reach
+        // multiplication: p · d < (d · d) << shift, so each numerator
+        // has magnitude below 2^(3b + 1 + shift).
+        (3 * bits + shift <= 62).then_some(shift)
+    }
+
+    fn closest(&self, capsule: CollisionCapsule, pos: Vec2, shift: Option<u32>) -> Vec2 {
+        let Some(shift) = shift else {
+            return closest_on_segment(capsule, pos);
+        };
         let dx = self.sx >> shift;
         let dy = self.sy >> shift;
-        // Each position difference is below 2^32 in magnitude. With both
-        // components below 2^15, the dot is below 2^48 and products below 2^63.
-        if dx.abs().max(dy.abs()) >= 1 << 15 {
-            return closest_on_segment(capsule, pos);
-        }
         let ax = i64::from(capsule.a.x.raw());
         let ay = i64::from(capsule.a.y.raw());
         let dot = (i64::from(pos.x.raw()) - ax) * dx + (i64::from(pos.y.raw()) - ay) * dy;
@@ -2829,6 +2838,30 @@ mod tests {
     }
 
     #[test]
+    fn rail_projection_uses_the_interior_dot_bound_at_the_i64_limit() {
+        let max = (1 << 20) - 1;
+        for shift in [2, 3] {
+            let end = rv(max << shift, -((max - 2) << shift));
+            for (a, b) in [(Vec2::ZERO, end), (end, Vec2::ZERO)] {
+                let rail = CollisionCapsule::new(a, b, Fixed::ONE, Fixed::ZERO).expect("rail");
+                let strip = RailStrip::new(rail, ContactKind::Penetration);
+                // At shift 2 the interior numerator nearly fills i64.
+                // One more shift needs wide arithmetic for the same direction.
+                assert_eq!(strip.projection_shift(), (shift == 2).then_some(shift));
+                let project = capsule_projection::<false>(rail, ContactKind::Penetration);
+                for pos in [
+                    rv(1, 0),
+                    end - rv(1, 0),
+                    rv(i32::MIN, i32::MAX),
+                    rv(i32::MAX, i32::MIN),
+                ] {
+                    assert_eq!(project(pos), Some(closest_on_segment(rail, pos)));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn reduced_rail_projection_matches_wide_at_scale_and_range_limits() {
         let min = i32::MIN;
         let max = i32::MAX;
@@ -2858,11 +2891,12 @@ mod tests {
             for (a, b) in [(start, end), (end, start)] {
                 let rail = CollisionCapsule::new(a, b, Fixed::ONE, Fixed::ZERO).expect("rail");
                 let strip = RailStrip::new(rail, ContactKind::Penetration);
+                let shift = strip.projection_shift();
                 for x in coords {
                     for y in coords {
                         let pos = rv(x, y);
                         assert_eq!(
-                            strip.closest(rail, pos),
+                            strip.closest(rail, pos, shift),
                             closest_on_segment(rail, pos),
                             "{rail:?}, {pos:?}"
                         );
