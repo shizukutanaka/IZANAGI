@@ -1191,40 +1191,39 @@ impl SoftBody {
                         (signed < Fixed::ZERO).then_some((signed, plane.normal))
                     },
                 ),
-                CollisionShape::Circle(circle) => self.resolve_radial::<CHECK_PINS>(
+                // Even the maximum squared distance penetrates these shapes.
+                // Skip per-particle rejection, not the projection itself.
+                CollisionShape::Circle(circle) if shape.always_penetrates() => self
+                    .resolve_penetrations::<CHECK_PINS, true>(
+                        particles.clone(),
+                        &mut bounds,
+                        circle.friction,
+                        |pos| Some(radial_penetration(pos - circle.center, circle.radius)),
+                    ),
+                CollisionShape::Capsule(capsule) if shape.always_penetrates() => {
+                    let project = capsule_projection::<false>(capsule, ContactKind::Penetration);
+                    self.resolve_penetrations::<CHECK_PINS, true>(
+                        particles.clone(),
+                        &mut bounds,
+                        capsule.friction,
+                        |pos| Some(radial_penetration(pos - project(pos)?, capsule.radius)),
+                    )
+                }
+                CollisionShape::Circle(circle) => self.resolve_penetrations::<CHECK_PINS, false>(
                     particles.clone(),
                     &mut bounds,
-                    circle.radius,
                     circle.friction,
                     circle_query(circle, ContactKind::Penetration),
                 ),
-                CollisionShape::Capsule(capsule) => self.resolve_radial::<CHECK_PINS>(
+                CollisionShape::Capsule(capsule) => self.resolve_penetrations::<CHECK_PINS, false>(
                     particles.clone(),
                     &mut bounds,
-                    capsule.radius,
                     capsule.friction,
                     capsule_query(capsule, ContactKind::Penetration),
                 ),
             };
         }
         corrected
-    }
-
-    fn resolve_radial<const CHECK_PINS: bool>(
-        &mut self,
-        particles: impl Iterator<Item = usize>,
-        bounds: &mut Option<ParticleBounds>,
-        radius: Fixed,
-        friction: Fixed,
-        contact: impl Fn(Vec2) -> Option<(Fixed, Vec2)>,
-    ) -> bool {
-        // Only check for repeated states when even a saturated distance
-        // penetrates: these shapes can collapse many particles together.
-        if ContactKind::Penetration.outside(Fixed::MAX, radius) {
-            self.resolve_penetrations::<CHECK_PINS, false>(particles, bounds, friction, contact)
-        } else {
-            self.resolve_penetrations::<CHECK_PINS, true>(particles, bounds, friction, contact)
-        }
     }
 
     fn resolve_penetrations<const CHECK_PINS: bool, const REUSE_HITS: bool>(
@@ -1486,17 +1485,25 @@ fn radial_contact(delta: Vec2, radius: Fixed, kind: ContactKind) -> Option<(Fixe
     if kind.outside(squared, radius) {
         return None;
     }
+    Some(radial_geometry(delta, radius, squared))
+}
+
+fn radial_penetration(delta: Vec2, radius: Fixed) -> (Fixed, Vec2) {
+    radial_geometry(delta, radius, delta.len_sq())
+}
+
+fn radial_geometry(delta: Vec2, radius: Fixed, squared: Fixed) -> (Fixed, Vec2) {
     // Keep the saturated case separate so both divisions can use a
     // constant divisor without approximating the normal with a reciprocal.
     let contact = |length: Fixed| {
         let normal = Vec2::new(delta.x.div(length), delta.y.div(length));
         (length - radius, normal)
     };
-    Some(match squared {
+    match squared {
         Fixed::ZERO => (-radius, Vec2::new(Fixed::ONE, Fixed::ZERO)),
         Fixed::MAX => contact(Fixed::MAX.sqrt()),
         _ => contact(squared.sqrt()),
-    })
+    }
 }
 
 fn circle_query(
@@ -1517,24 +1524,34 @@ fn capsule_query(
     kind: ContactKind,
 ) -> impl Fn(Vec2) -> Option<(Fixed, Vec2)> {
     let reach = kind.bounds(capsule.a, capsule.b, capsule.radius);
-    let lo = Vec2::min(capsule.a, capsule.b);
-    let hi = Vec2::max(capsule.a, capsule.b);
-    let strip = (lo.x != hi.x && lo.y != hi.y).then(|| RailStrip::new(capsule, kind));
+    let project = capsule_projection::<true>(capsule, kind);
     move |pos| {
         if !reach.contains(pos) {
             return None;
         }
+        radial_contact(pos - project(pos)?, capsule.radius, kind)
+    }
+}
+
+fn capsule_projection<const CHECK_STRIP: bool>(
+    capsule: CollisionCapsule,
+    kind: ContactKind,
+) -> impl Fn(Vec2) -> Option<Vec2> {
+    let lo = Vec2::min(capsule.a, capsule.b);
+    let hi = Vec2::max(capsule.a, capsule.b);
+    let strip = (lo.x != hi.x && lo.y != hi.y).then(|| RailStrip::new(capsule, kind));
+    move |pos| {
         // For an axis-aligned segment (including a single point) the box is
         // the segment itself. Only diagonal rails need a projection.
         let nearest = if let Some(strip) = &strip {
-            if strip.excludes(pos) {
+            if CHECK_STRIP && strip.excludes(pos) {
                 return None;
             }
             strip.closest(capsule, pos)
         } else {
             pos.clamp(lo, hi)
         };
-        radial_contact(pos - nearest, capsule.radius, kind)
+        Some(nearest)
     }
 }
 
@@ -2228,6 +2245,45 @@ mod tests {
     }
 
     #[test]
+    fn guaranteed_penetrations_match_checked_queries_at_the_radius_cutoff() {
+        let limit = Fixed::MAX.sqrt();
+        let far = rv(i32::MIN, i32::MAX);
+        let friction = f(1, 3);
+        let mut initial = SoftBody::new(&[far, v(1, 2), Vec2::ZERO, v(2, 1), far]);
+        initial.pin(1);
+        initial.prev[4] = Vec2::ZERO;
+        for radius in [limit, limit + Fixed::from_raw(1), Fixed::MAX] {
+            let circle = CollisionCircle::new(Vec2::ZERO, radius, friction).expect("circle");
+            for end in [Vec2::ZERO, v(3, 0), v(0, 3), v(3, 2), rv(i32::MAX, 1)] {
+                let rail = CollisionCapsule::new(Vec2::ZERO, end, radius, friction).expect("rail");
+                let mut actual = initial.clone();
+                let mut expected = initial.clone();
+                let mut corrected = false;
+                for i in 0..expected.pos.len() {
+                    if expected.is_pinned(i) {
+                        continue;
+                    }
+                    let pos = expected.pos[i];
+                    let delta = pos - closest_on_segment(rail, pos);
+                    let signed = delta.len() - radius;
+                    if signed < Fixed::ZERO {
+                        let normal = delta.normalize().unwrap_or(v(1, 0));
+                        expected.resolve_contact(i, signed, normal, friction);
+                        corrected = true;
+                    }
+                }
+                assert_eq!(actual.resolve_shapes(&[rail]), corrected);
+                assert_eq!(actual, expected, "{rail:?}");
+                if end == Vec2::ZERO {
+                    let mut disk = initial.clone();
+                    assert_eq!(disk.resolve_shapes(&[circle]), corrected);
+                    assert_eq!(disk, expected, "{circle:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn coincident_radial_hits_share_geometry_but_keep_distinct_velocities() {
         let radius = Fixed::from_int(190);
         let friction = f(1, 2);
@@ -2248,7 +2304,7 @@ mod tests {
 
         let queries = core::cell::Cell::new(0);
         assert!(
-            body.resolve_radial::<true>(0..6, &mut None, radius, friction, |pos| {
+            body.resolve_penetrations::<true, true>(0..6, &mut None, friction, |pos| {
                 queries.set(queries.get() + 1);
                 query(pos)
             })
