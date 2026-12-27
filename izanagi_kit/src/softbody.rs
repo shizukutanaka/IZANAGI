@@ -1621,7 +1621,9 @@ fn capsule_projection<const CHECK_STRIP: bool>(
     let lo = Vec2::min(capsule.a, capsule.b);
     let hi = Vec2::max(capsule.a, capsule.b);
     let strip = (lo.x != hi.x && lo.y != hi.y).then(|| RailStrip::new(capsule, kind));
-    let shift = strip.as_ref().and_then(RailStrip::projection_shift);
+    let projection = strip
+        .as_ref()
+        .map_or(RailProjection::Reduced(0), RailStrip::projection);
     move |pos| {
         // For an axis-aligned segment (including a single point) the box is
         // the segment itself. Only diagonal rails need a projection.
@@ -1629,7 +1631,7 @@ fn capsule_projection<const CHECK_STRIP: bool>(
             if CHECK_STRIP && strip.excludes(pos) {
                 return None;
             }
-            strip.closest(capsule, pos, shift)
+            strip.closest(capsule, pos, projection)
         } else {
             pos.clamp(lo, hi)
         };
@@ -1642,6 +1644,12 @@ fn raw_offset(to: Vec2, from: Vec2) -> (i128, i128) {
         i128::from(to.x.raw()) - i128::from(from.x.raw()),
         i128::from(to.y.raw()) - i128::from(from.y.raw()),
     )
+}
+
+#[derive(Clone, Copy)]
+enum RailProjection {
+    Reduced(u32),
+    Wide(u64),
 }
 
 struct RailStrip {
@@ -1696,9 +1704,24 @@ impl RailStrip {
         (3 * bits + shift <= 62).then_some(shift)
     }
 
-    fn closest(&self, capsule: CollisionCapsule, pos: Vec2, shift: Option<u32>) -> Vec2 {
-        let Some(shift) = shift else {
-            return self.closest_wide(capsule, pos);
+    fn projection(&self) -> RailProjection {
+        if let Some(shift) = self.projection_shift() {
+            return RailProjection::Reduced(shift);
+        }
+        // Each position difference is < 2^32 in magnitude. Bound the dot
+        // product below 2^63 and the squared length at most 2^62.
+        if self.sx.abs() + self.sy.abs() > 1 << 31 {
+            return RailProjection::Wide(0);
+        }
+        let denom = (self.sx * self.sx + self.sy * self.sy) as u64;
+        let divisor = (denom << denom.leading_zeros()) >> 32;
+        RailProjection::Wide(u64::MAX / divisor)
+    }
+
+    fn closest(&self, capsule: CollisionCapsule, pos: Vec2, projection: RailProjection) -> Vec2 {
+        let shift = match projection {
+            RailProjection::Reduced(shift) => shift,
+            RailProjection::Wide(factor) => return self.closest_wide(capsule, pos, factor),
         };
         let dx = self.sx >> shift;
         let dy = self.sy >> shift;
@@ -1719,13 +1742,12 @@ impl RailStrip {
     }
 
     #[inline(never)]
-    fn closest_wide(&self, capsule: CollisionCapsule, pos: Vec2) -> Vec2 {
-        let (dx, dy) = (self.sx, self.sy);
-        // Each position difference is < 2^32 in magnitude. Bound the dot
-        // product below 2^63 and the squared length at most 2^62.
-        if dx.abs() + dy.abs() > 1 << 31 {
+    fn closest_wide(&self, capsule: CollisionCapsule, pos: Vec2, factor: u64) -> Vec2 {
+        // A normalized divisor fits in 32 bits, so a real factor is never zero.
+        if factor == 0 {
             return closest_on_segment(capsule, pos);
         }
+        let (dx, dy) = (self.sx, self.sy);
         let ax = i64::from(capsule.a.x.raw());
         let ay = i64::from(capsule.a.y.raw());
         let dot = (i64::from(pos.x.raw()) - ax) * dx + (i64::from(pos.y.raw()) - ay) * dy;
@@ -1736,13 +1758,12 @@ impl RailStrip {
         if dot >= denom {
             return capsule.b;
         }
-        // Share one Q32 ratio. Normalizing preserves every bit of dot.
-        // Truncating the divisor inflates the ratio by < 1/divisor <= 2^-31;
-        // rounding the quotient down loses < 2^-32. Since |d| <= 2^31,
-        // either error needs at most one step of correction.
+        // In Q32 units, truncating the normalized divisor adds < 2.
+        // The reciprocal is short by at most 2^-64, losing < 1 unit for
+        // a normalized dot < 2^64. Taking the high half loses < 1 more.
+        // Either way |d| < 2^31 leaves at most one step to correct.
         let shift = denom.leading_zeros();
-        let divisor = ((denom as u64) << shift) >> 32;
-        let ratio = ((dot as u64) << shift) / divisor;
+        let ratio = ((u128::from((dot as u64) << shift) * u128::from(factor)) >> 64) as u64;
         let offset = |d: i64| {
             // ratio <= 2^32 + 1 and |d| < 2^31 on a diagonal.
             let q = (ratio as i64 * d) >> 32;
@@ -3013,8 +3034,8 @@ mod tests {
 
     #[test]
     fn wide_rail_projection_corrects_both_quotient_errors() {
-        // At the dot-product limit, x needs +1 for (3, 1) and -1 for
-        // (MAX, 0). Increasing the y span by one requires the i128 fallback.
+        // At the dot-product limit, x needs +1 for (3, 1).
+        // Increasing the y span by one requires the i128 fallback.
         for end in [rv(i32::MAX, 1), rv(i32::MAX, 2)] {
             for (a, b) in [(Vec2::ZERO, end), (end, Vec2::ZERO)] {
                 let rail = CollisionCapsule::new(a, b, Fixed::MAX, Fixed::ZERO).expect("rail");
@@ -3036,18 +3057,38 @@ mod tests {
     #[test]
     fn wide_rail_ratio_can_round_above_one_and_preserves_negative_multiples() {
         // One raw dot unit before the end, the Q32 estimate is 2^32 + 1.
-        let x = (1 << 30) + (1 << 14) + 1;
+        let x = (1 << 30) + 17_379;
         for (end, pos) in [
             (rv(x, 1), rv(x, 0)),
             (rv(-x, -1), rv(-x, 0)),
+            (rv(1_073_758_209, 1), rv(1_073_758_209, 0)),
             (rv(-2 * 65_536_001, 2), rv(-65_536_001, 1)),
             (rv(2, -2 * 65_536_001), rv(1, -65_536_001)),
         ] {
             let rail =
                 CollisionCapsule::new(Vec2::ZERO, end, Fixed::MAX, Fixed::ZERO).expect("rail");
             let strip = RailStrip::new(rail, ContactKind::Penetration);
-            assert_eq!(strip.projection_shift(), None);
-            assert_eq!(strip.closest_wide(rail, pos), closest_on_segment(rail, pos));
+            assert!(matches!(strip.projection(), RailProjection::Wide(1..)));
+            assert_eq!(
+                strip.closest(rail, pos, strip.projection()),
+                closest_on_segment(rail, pos)
+            );
+        }
+    }
+
+    #[test]
+    fn wide_rail_reciprocal_corrects_nearly_two_lost_q32_units() {
+        // Both reciprocal truncation and the high product lose almost a
+        // full Q32 unit. The uncorrected x offset is one raw unit short.
+        for sign in [-1, 1] {
+            let end = rv(sign * 2_126_013_430, 1);
+            let pos = rv(sign * 2_125_271_064, 1);
+            let rail =
+                CollisionCapsule::new(Vec2::ZERO, end, Fixed::ONE, Fixed::ZERO).expect("rail");
+            let project = capsule_projection::<false>(rail, ContactKind::Penetration);
+            for p in [pos, end - pos, Vec2::ZERO, end] {
+                assert_eq!(project(p), Some(closest_on_segment(rail, p)));
+            }
         }
     }
 
@@ -3083,12 +3124,12 @@ mod tests {
             for (a, b) in [(start, end), (end, start)] {
                 let rail = CollisionCapsule::new(a, b, Fixed::ONE, Fixed::ZERO).expect("rail");
                 let strip = RailStrip::new(rail, ContactKind::Penetration);
-                let shift = strip.projection_shift();
+                let projection = strip.projection();
                 for x in coords {
                     for y in coords {
                         let pos = rv(x, y);
                         assert_eq!(
-                            strip.closest(rail, pos, shift),
+                            strip.closest(rail, pos, projection),
                             closest_on_segment(rail, pos),
                             "{rail:?}, {pos:?}"
                         );
