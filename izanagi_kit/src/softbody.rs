@@ -1176,9 +1176,22 @@ impl SoftBody {
         particles: impl Iterator<Item = usize> + Clone,
         mut bounds: Option<ParticleBounds>,
     ) -> bool {
+        // No later rejection can use the expanded bounds once every
+        // remaining shape is guaranteed to penetrate.
+        let bounded_len = if bounds.is_some() {
+            shapes
+                .iter()
+                .rposition(|&s| !s.into().always_penetrates())
+                .map_or(0, |i| i + 1)
+        } else {
+            0
+        };
         let mut corrected = false;
-        for &shape in shapes {
+        for (i, &shape) in shapes.iter().enumerate() {
             let shape = shape.into();
+            if i == bounded_len {
+                bounds = None;
+            }
             if bounds
                 .as_ref()
                 .is_some_and(|b| b.excludes(&shape, ContactKind::Penetration))
@@ -1288,9 +1301,9 @@ impl SoftBody {
         friction: Fixed,
     ) {
         let mut velocity = velocity_before;
-        let inward_speed = velocity_before.dot(normal);
-        if inward_speed < Fixed::ZERO {
-            velocity = velocity - normal.scale(inward_speed);
+        let normal_speed = velocity_before.dot(normal);
+        if normal_speed < Fixed::ZERO {
+            velocity = velocity - normal.scale(normal_speed);
         }
         // At rest both components vanish. Otherwise, with zero friction the
         // split and recombination cancel unless the subtraction saturates.
@@ -1302,7 +1315,14 @@ impl SoftBody {
                 || max_abs(normal) > Fixed::from_int(2).raw() as u32
                 || max_abs(velocity) > Fixed::from_int(2048).raw() as u32)
         {
-            let normal_velocity = normal.scale(velocity.dot(normal));
+            // Only inward motion changed. Its rounded projection can
+            // still have a nonzero normal component.
+            let speed = if normal_speed < Fixed::ZERO {
+                velocity.dot(normal)
+            } else {
+                normal_speed
+            };
+            let normal_velocity = normal.scale(speed);
             let tangential_velocity = velocity - normal_velocity;
             velocity = normal_velocity + tangential_velocity.scale(Fixed::ONE - friction);
         }
@@ -2315,6 +2335,26 @@ mod tests {
         );
         assert_eq!(queries.get(), 2);
         assert_ne!(body.prev[0], body.prev[2]);
+        assert_eq!(body, expected);
+    }
+
+    #[test]
+    fn bounds_capture_earlier_projections_before_a_guaranteed_suffix() {
+        let radius = Fixed::from_int(190);
+        let circle = CollisionCircle::new(Vec2::ZERO, radius, f(1, 2)).expect("circle");
+        let stop = CollisionPlane::new(v(180, 0), v(-1, 0), Fixed::ZERO).expect("stop");
+        let rail = CollisionCapsule::new(v(160, 1), v(210, 1), radius, f(1, 3)).expect("rail");
+        let shapes: [CollisionShape; 4] = [circle.into(), stop.into(), rail.into(), rail.into()];
+        let mut body = SoftBody::new(&[v(1, 0); 3]);
+        body.pin(1);
+        body.prev[2] = v(0, -2);
+        let mut expected = body.clone();
+        for shape in &shapes {
+            expected.resolve_shapes(std::slice::from_ref(shape));
+        }
+        // Only the first disk puts the particles beyond the stop.
+        assert_eq!(expected.pos[0].x, Fixed::from_int(180));
+        assert!(body.resolve_shapes(&shapes));
         assert_eq!(body, expected);
     }
 
