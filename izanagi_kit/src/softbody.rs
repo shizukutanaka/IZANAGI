@@ -1250,7 +1250,8 @@ impl SoftBody {
         friction: Fixed,
         contact: impl Fn(Vec2) -> Option<(Fixed, Vec2)>,
     ) -> bool {
-        let mut last_hit = None;
+        // Cache values rather than the index of a particle to read back.
+        let mut last_hit: Option<RadialHit> = None;
         let mut corrected = false;
         for i in particles {
             if CHECK_PINS && self.pinned[i] {
@@ -1258,24 +1259,32 @@ impl SoftBody {
             }
             // Equal positions share the normal and projection (already in
             // bounds), but not necessarily the incoming velocity.
-            if let Some((pos, last_prev, normal, j)) = last_hit {
-                if self.pos[i] == pos {
+            if let Some(hit) = &mut last_hit {
+                if self.pos[i] == hit.pos {
                     let prev = self.prev[i];
-                    self.pos[i] = self.pos[j];
-                    if prev == last_prev {
-                        self.prev[i] = self.prev[j];
-                    } else {
-                        self.resolve_velocity(i, pos - prev, normal, friction);
-                        last_hit = Some((pos, prev, normal, i));
+                    if prev != hit.prev {
+                        hit.prev = prev;
+                        hit.projected_prev =
+                            Self::contact_prev(hit.projected, hit.pos - prev, hit.normal, friction);
                     }
+                    self.pos[i] = hit.projected;
+                    self.prev[i] = hit.projected_prev;
                     continue;
                 }
             }
             if let Some((signed, normal)) = contact(self.pos[i]) {
-                if REUSE_HITS {
-                    last_hit = Some((self.pos[i], self.prev[i], normal, i));
-                }
+                let pos = self.pos[i];
+                let prev = self.prev[i];
                 self.resolve_contact(i, signed, normal, friction);
+                if REUSE_HITS {
+                    last_hit = Some(RadialHit {
+                        pos,
+                        prev,
+                        normal,
+                        projected: self.pos[i],
+                        projected_prev: self.prev[i],
+                    });
+                }
                 // This projection can move a particle into a later shape.
                 if let Some(bounds) = bounds {
                     bounds.include(self.pos[i]);
@@ -1286,34 +1295,31 @@ impl SoftBody {
         corrected
     }
 
+    #[inline(always)]
     fn resolve_contact(&mut self, index: usize, signed: Fixed, normal: Vec2, friction: Fixed) {
         let velocity_before = self.pos[index] - self.prev[index];
         self.pos[index] = self.pos[index] - normal.scale(signed);
-        self.resolve_velocity(index, velocity_before, normal, friction);
+        self.prev[index] = Self::contact_prev(self.pos[index], velocity_before, normal, friction);
     }
 
-    #[inline]
-    fn resolve_velocity(
-        &mut self,
-        index: usize,
-        velocity_before: Vec2,
-        normal: Vec2,
-        friction: Fixed,
-    ) {
+    #[inline(always)]
+    fn contact_prev(projected: Vec2, velocity_before: Vec2, normal: Vec2, friction: Fixed) -> Vec2 {
+        if velocity_before == Vec2::ZERO {
+            return projected;
+        }
         let mut velocity = velocity_before;
         let normal_speed = velocity_before.dot(normal);
         if normal_speed < Fixed::ZERO {
             velocity = velocity - normal.scale(normal_speed);
         }
-        // At rest both components vanish. Otherwise, with zero friction the
-        // split and recombination cancel unless the subtraction saturates.
+        // With zero friction the split and recombination cancel unless
+        // the subtraction saturates.
         // For |v| <= 2048 and |n| <= 2 per axis, |v · n| <= 8192, so each
         // tangential component is bounded by 2048 + 2 * 8192.
         let max_abs = |v: Vec2| v.x.raw().unsigned_abs().max(v.y.raw().unsigned_abs());
-        if velocity != Vec2::ZERO
-            && (friction != Fixed::ZERO
-                || max_abs(normal) > Fixed::from_int(2).raw() as u32
-                || max_abs(velocity) > Fixed::from_int(2048).raw() as u32)
+        if friction != Fixed::ZERO
+            || max_abs(normal) > Fixed::from_int(2).raw() as u32
+            || max_abs(velocity) > Fixed::from_int(2048).raw() as u32
         {
             // Only inward motion changed. Its rounded projection can
             // still have a nonzero normal component.
@@ -1325,7 +1331,7 @@ impl SoftBody {
             let normal_velocity = normal.scale(speed);
             velocity = Self::apply_friction(velocity, normal_velocity, friction);
         }
-        self.prev[index] = self.pos[index] - velocity;
+        projected - velocity
     }
 
     fn apply_friction(velocity: Vec2, normal_velocity: Vec2, friction: Fixed) -> Vec2 {
@@ -1517,6 +1523,14 @@ impl ContactKind {
             hi: Vec2::max(a, b) + margin,
         }
     }
+}
+
+struct RadialHit {
+    pos: Vec2,
+    prev: Vec2,
+    normal: Vec2,
+    projected: Vec2,
+    projected_prev: Vec2,
 }
 
 fn radial_contact(delta: Vec2, radius: Fixed, kind: ContactKind) -> Option<(Fixed, Vec2)> {
@@ -2380,6 +2394,37 @@ mod tests {
         assert_eq!(queries.get(), 2);
         assert_ne!(body.prev[0], body.prev[2]);
         assert_eq!(body, expected);
+    }
+
+    #[test]
+    fn cached_rail_response_tracks_changes_to_and_from_rest_across_pins() {
+        let p = v(1, 0);
+        let moving = v(2, -2);
+        for friction in [Fixed::ZERO, f(1, 3), f(1, 2), Fixed::ONE] {
+            let rail =
+                CollisionCapsule::new(v(-300, 0), v(-298, 10), Fixed::from_int(190), friction)
+                    .expect("rail");
+            let mut body = SoftBody::new(&[p; 11]);
+            for i in (1..11).step_by(2) {
+                body.pin(i);
+            }
+            // Movable particles alternate between runs of matching states.
+            for i in [0, 6, 8] {
+                body.prev[i] = moving;
+            }
+            let mut expected = body.clone();
+            for i in (0..11).step_by(2) {
+                let mut single = SoftBody::new(&[p]);
+                single.prev[0] = body.prev[i];
+                assert!(single.resolve_shapes(&[rail]));
+                expected.pos[i] = single.pos[0];
+                expected.prev[i] = single.prev[0];
+            }
+            assert!(body.resolve_shapes(&[rail]));
+            assert_eq!(body, expected);
+            assert_eq!(body.prev[2], body.pos[2]);
+            assert_ne!(body.prev[6], body.pos[6]);
+        }
     }
 
     #[test]
