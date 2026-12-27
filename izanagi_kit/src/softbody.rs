@@ -1698,7 +1698,7 @@ impl RailStrip {
 
     fn closest(&self, capsule: CollisionCapsule, pos: Vec2, shift: Option<u32>) -> Vec2 {
         let Some(shift) = shift else {
-            return closest_on_segment(capsule, pos);
+            return self.closest_wide(capsule, pos);
         };
         let dx = self.sx >> shift;
         let dy = self.sy >> shift;
@@ -1715,6 +1715,45 @@ impl RailStrip {
         Vec2::new(
             Fixed::from_raw((ax + dx * dot / denom) as i32),
             Fixed::from_raw((ay + dy * dot / denom) as i32),
+        )
+    }
+
+    #[inline(never)]
+    fn closest_wide(&self, capsule: CollisionCapsule, pos: Vec2) -> Vec2 {
+        let (dx, dy) = (self.sx, self.sy);
+        // Each position difference is < 2^32 in magnitude. Bound the dot
+        // product below 2^63 and the squared length at most 2^62.
+        if dx.abs() + dy.abs() > 1 << 31 {
+            return closest_on_segment(capsule, pos);
+        }
+        let ax = i64::from(capsule.a.x.raw());
+        let ay = i64::from(capsule.a.y.raw());
+        let dot = (i64::from(pos.x.raw()) - ax) * dx + (i64::from(pos.y.raw()) - ay) * dy;
+        if dot <= 0 {
+            return capsule.a;
+        }
+        let denom = dx * dx + dy * dy;
+        if dot >= denom {
+            return capsule.b;
+        }
+        // Keep 32 significant bits so the scaled numerator fits i64.
+        // Truncating both terms changes dot / denom by less than
+        // 1 / (denom >> shift): dot <= denom, and each loses < 1 scaled
+        // unit. With a nonzero shift the divisor is >= 2^31 >= |d|,
+        // so the integer quotient needs at most one step of correction.
+        let shift = 32_u32.saturating_sub(denom.leading_zeros());
+        let offset = |d: i64| {
+            let q = (dot >> shift) * d.abs() / (denom >> shift);
+            // The exact residual lies in [-denom, 2 * denom), so its low
+            // 64 bits suffice even when the individual products overflow.
+            let residual = dot
+                .wrapping_mul(d.abs())
+                .wrapping_sub(q.wrapping_mul(denom));
+            (q + i64::from(residual >= denom) - i64::from(residual < 0)) * d.signum()
+        };
+        Vec2::new(
+            Fixed::from_raw((ax + offset(dx)) as i32),
+            Fixed::from_raw((ay + offset(dy)) as i32),
         )
     }
 }
@@ -2954,7 +2993,7 @@ mod tests {
                 let rail = CollisionCapsule::new(a, b, Fixed::ONE, Fixed::ZERO).expect("rail");
                 let strip = RailStrip::new(rail, ContactKind::Penetration);
                 // At shift 2 the interior numerator nearly fills i64.
-                // One more shift needs wide arithmetic for the same direction.
+                // One more shift needs the wide projection path.
                 assert_eq!(strip.projection_shift(), (shift == 2).then_some(shift));
                 let project = capsule_projection::<false>(rail, ContactKind::Penetration);
                 for pos in [
@@ -2962,6 +3001,28 @@ mod tests {
                     end - rv(1, 0),
                     rv(i32::MIN, i32::MAX),
                     rv(i32::MAX, i32::MIN),
+                ] {
+                    assert_eq!(project(pos), Some(closest_on_segment(rail, pos)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wide_rail_projection_corrects_both_quotient_errors_before_applying_sign() {
+        // At the dot-product limit, x needs +1 for (3, 1) and -1 for
+        // (MAX, 0). Increasing the y span by one requires the i128 fallback.
+        for end in [rv(i32::MAX, 1), rv(i32::MAX, 2)] {
+            for (a, b) in [(Vec2::ZERO, end), (end, Vec2::ZERO)] {
+                let rail = CollisionCapsule::new(a, b, Fixed::MAX, Fixed::ZERO).expect("rail");
+                let project = capsule_projection::<false>(rail, ContactKind::Penetration);
+                for pos in [
+                    rv(3, 1),
+                    rv(i32::MAX, 0),
+                    end - rv(3, 1),
+                    end - rv(i32::MAX, 0),
+                    rv(i32::MIN, i32::MIN),
+                    rv(i32::MAX, i32::MAX),
                 ] {
                     assert_eq!(project(pos), Some(closest_on_segment(rail, pos)));
                 }
@@ -2980,6 +3041,8 @@ mod tests {
             (rv(min, min), rv(max - 131071, max - 131071)),
             (rv(0, 0), rv(32767, -32766)),
             (rv(0, 0), rv(32768, -32767)),
+            (rv(0, 0), rv(1_234_567_891, -345_678_901)),
+            (rv(min, min), rv(-1, min + 1)),
             (rv(min, max), rv(max, min)),
         ];
         let coords = [
