@@ -108,17 +108,18 @@ const LN2_RAW: i32 = 45426;
 /// [`Fixed::exp2`].
 const LOG2E_RAW: i32 = 94548;
 
-// At each bucket's upper endpoint c = (prefix + 1) * 2^23, store
-// ceil(2^46 / sqrt(c)): the smallest s with s² * (prefix + 1) >= 2^69.
-const ROOT_SLOPES: [u32; 512] = {
-    let mut slopes = [0; 512];
-    let mut prefix = 128;
+// Index directly by the top 12 bits (normalization leaves 0..1024 unused).
+// At each bucket's midpoint c = (2*prefix + 1) * 2^19, store
+// ceil(2^46 / sqrt(c)): the smallest s with s² * (2*prefix + 1) >= 2^73.
+const ROOT_SLOPES: [u32; 4096] = {
+    let mut slopes = [0; 4096];
+    let mut prefix = 1024;
     while prefix < slopes.len() {
         let mut lo = 1_u128 << 30;
         let mut hi = 1_u128 << 31;
         while lo < hi {
             let mid = (lo + hi) / 2;
-            if mid * mid * ((prefix + 1) as u128) < 1_u128 << 69 {
+            if mid * mid * ((2 * prefix + 1) as u128) < 1_u128 << 73 {
                 lo = mid + 1;
             } else {
                 hi = mid;
@@ -130,11 +131,12 @@ const ROOT_SLOPES: [u32; 512] = {
     slopes
 };
 
-/// Floor of the square root of `n` by integer Newton iteration.
+/// Floor of the square root of `n` using an integer tangent estimate.
 /// (`u64::isqrt` stabilised in 1.84, past this crate's 1.75 MSRV.)
 ///
 /// Shared by `geometry::isqrt` — keep this the crate's single integer-square-
 /// root implementation.
+#[inline(always)]
 pub(crate) fn isqrt_u64(n: u64) -> u64 {
     if n < 2 {
         return n;
@@ -142,16 +144,22 @@ pub(crate) fn isqrt_u64(n: u64) -> u64 {
     // Normalize x = (n << shift) / 2^32, with 2^30 <= x < 2^32.
     let shift = n.leading_zeros() & !1;
     let floor_x = (n << shift) >> 32;
-    let prefix = floor_x >> 23;
-    let c = (prefix + 1) << 23;
+    let prefix = floor_x >> 20;
+    let c = (2 * prefix + 1) << 19;
     // The tangent (x+c)/(2 sqrt(c)) bounds sqrt(x) from above.
-    // Round x and the slope up; x+1+c <= 2^33 and slope < 2^31.
+    // Round x and the slope up; floor_x+1+c <= 2^33 and slope < 2^31.
     let slope = u64::from(ROOT_SLOPES[prefix as usize]);
     // The product scales the tangent by 2^47; sqrt(n) = sqrt(x) * 2^(16-shift/2).
     let seed = ((floor_x + 1 + c) * slope) >> (31 + shift / 2);
-    // For r = sqrt(c/x), r - 1 < 1/256. The tangent's relative error
-    // (r-1)^2/(2r) is < 2^-17. Rounding adds < 2^-29, so the total is
-    // < 2^-16. One Newton step squares and halves that bound: < 2^-33.
+    // |sqrt(c)-sqrt(x)| <= 2^19 / 2^16 = 8. The tangent overshoots
+    // by at most 8²/(2 sqrt(c)) <= 2^-10. Rounding x and the slope
+    // adds at most 2^-16 + 2^33 / 2^47 before scaling.
+    // For n < 2^48 the scale is at most 256, so the error is below one.
+    if n < 1 << 48 {
+        return seed - u64::from(seed * seed > n);
+    }
+    // For wider inputs the relative error is below 2^-24. One Newton
+    // step squares and halves that bound, leaving < 1 unit of error.
     // Truncating the seed can at worst start at floor(sqrt(n)), in
     // which case Newton can only return that value or its successor.
     let root = (seed + n / seed) >> 1;
@@ -1150,8 +1158,8 @@ mod tests {
 
     #[test]
     fn square_root_slopes_round_up_without_overflow() {
-        for (prefix, &slope) in ROOT_SLOPES.iter().enumerate().skip(128) {
-            let c = (prefix as u128 + 1) << 23;
+        for (prefix, &slope) in ROOT_SLOPES.iter().enumerate().skip(1024) {
+            let c = (2 * prefix as u128 + 1) << 19;
             let s = u128::from(slope);
             assert!((1 << 30..1 << 31).contains(&s));
             assert!((s - 1) * (s - 1) * c < 1 << 92);
@@ -1173,12 +1181,12 @@ mod tests {
             check(u64::from(n));
         }
         // Both ends and both sides of the midpoint of each normalized bucket.
-        for shift in (1..=55).step_by(2) {
+        for shift in (0..=52).step_by(2) {
             let mask = (1_u64 << shift) - 1;
-            for prefix in 128_u64..512 {
+            for prefix in 1024_u64..4096 {
                 check(prefix << shift);
                 check((prefix << shift) | (mask >> 1));
-                check((prefix << shift) | (1 << (shift - 1)));
+                check((prefix << shift) | mask.div_ceil(2));
                 check((prefix << shift) | mask);
             }
         }
@@ -1188,7 +1196,14 @@ mod tests {
             check(power);
             check(power + 1);
         }
-        for root in [65535_u64, 65536, 1234567, 1 << 31, u64::from(u32::MAX)] {
+        for root in [
+            65535_u64,
+            65536,
+            1234567,
+            1 << 24,
+            1 << 31,
+            u64::from(u32::MAX),
+        ] {
             let square = root * root;
             check(square - 1);
             check(square);
