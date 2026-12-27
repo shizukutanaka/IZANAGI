@@ -1194,7 +1194,38 @@ impl SoftBody {
         let indices = offsets[..count]
             .iter()
             .map(|&offset| first + usize::from(offset));
-        self.resolve_batch::<false>(shapes, indices, bounds)
+        // No later shape can reject a particle in this suffix. For scattered
+        // movable particles, skip the last-hit cache as well as bounds updates.
+        let split = shapes
+            .iter()
+            .rposition(|&s| {
+                let shape = s.into();
+                !matches!(shape, CollisionShape::Capsule(_)) || !shape.always_penetrates()
+            })
+            .map_or(0, |i| i + 1);
+        let (prefix, rails) = shapes.split_at(split);
+        let mut corrected = self.resolve_batch::<false>(prefix, indices.clone(), bounds);
+        if rails.is_empty() {
+            return corrected;
+        }
+        // Both ends of the trimmed span are movable. Keep sharing hits
+        // when the first pair suggests the body has collapsed.
+        if self.pos[first] == self.pos[first + usize::from(offsets[1])] {
+            corrected |= self.resolve_batch::<false>(rails, indices, None);
+            return corrected;
+        }
+        for &shape in rails {
+            if let CollisionShape::Capsule(rail) = shape.into() {
+                let project = capsule_projection::<false>(rail, ContactKind::Penetration);
+                corrected |= self.resolve_penetrations::<false, false>(
+                    indices.clone(),
+                    &mut None,
+                    rail.friction,
+                    |pos| Some(radial_penetration(pos - project(pos)?, rail.radius)),
+                );
+            }
+        }
+        corrected
     }
 
     fn resolve_batch<const CHECK_PINS: bool>(
@@ -2676,6 +2707,42 @@ mod tests {
             }
             assert_eq!(body.resolve_shapes(&shapes), corrected, "mask {mask}");
             assert_eq!(body, expected, "mask {mask}");
+        }
+    }
+
+    #[test]
+    fn mixed_dense_rail_suffix_matches_individual_projections() {
+        let a = v(-1000, -1000);
+        let b = v(1000, 1000) + rv(1, 0);
+        let rail = |a, b, friction| {
+            CollisionShape::from(
+                CollisionCapsule::new(a, b, Fixed::from_int(190), friction).expect("rail"),
+            )
+        };
+        let rails = [
+            rail(a, b, Fixed::ZERO),
+            rail(b, a, f(1, 3)),
+            rail(v(0, 1), v(0, 1), f(1, 2)),
+            rail(v(3, 0), v(3, 5), Fixed::ONE),
+        ];
+        let mut prefixed = chained_projections().to_vec();
+        prefixed.extend(rails);
+        for shapes in [rails.as_slice(), prefixed.as_slice()] {
+            for second in [v(1, 2), v(3, -5)] {
+                let mut body = SoftBody::new(&[v(1, 2); 9]);
+                for i in (0..9).step_by(2) {
+                    body.pin(i);
+                }
+                body.set_position(3, second);
+                body.prev[3] = v(-2, 8);
+                body.prev[7] = rv(i32::MIN, i32::MAX);
+                let mut expected = body.clone();
+                for shape in shapes {
+                    expected.resolve_shapes(std::slice::from_ref(shape));
+                }
+                assert!(body.resolve_shapes(shapes));
+                assert_eq!(body, expected);
+            }
         }
     }
 
