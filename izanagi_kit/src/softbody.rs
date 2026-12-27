@@ -1323,10 +1323,25 @@ impl SoftBody {
                 normal_speed
             };
             let normal_velocity = normal.scale(speed);
-            let tangential_velocity = velocity - normal_velocity;
-            velocity = normal_velocity + tangential_velocity.scale(Fixed::ONE - friction);
+            velocity = Self::apply_friction(velocity, normal_velocity, friction);
         }
         self.prev[index] = self.pos[index] - velocity;
+    }
+
+    fn apply_friction(velocity: Vec2, normal_velocity: Vec2, friction: Fixed) -> Vec2 {
+        // All colliders clamp friction to [0, 1]. Keep the saturated
+        // subtraction, but scaling its result down and adding it back
+        // cannot overshoot either endpoint, even with rounding toward -∞.
+        let keep = i64::from(Fixed::ONE.raw() - friction.raw());
+        let combine = |v: Fixed, n: Fixed| {
+            let tangent = i64::from((v - n).raw());
+            let retained = (tangent * keep).div_euclid(i64::from(Fixed::ONE.raw()));
+            Fixed::from_raw(n.raw() + retained as i32)
+        };
+        Vec2::new(
+            combine(velocity.x, normal_velocity.x),
+            combine(velocity.y, normal_velocity.y),
+        )
     }
 
     fn relax_muscles(&mut self) -> bool {
@@ -2024,6 +2039,26 @@ mod tests {
         let velocity = body.velocity(0).expect("particle exists");
         assert_eq!(velocity.x, Fixed::from_int(2));
         assert_eq!(velocity.y, Fixed::ZERO);
+    }
+
+    #[test]
+    fn friction_preserves_saturated_differences_and_negative_rounding() {
+        let extremes = rv(i32::MIN, i32::MAX);
+        for (velocity, normal_velocity) in [
+            (extremes, rv(i32::MAX, i32::MIN)),
+            (extremes, Vec2::ZERO),
+            (extremes, rv(i32::MIN + 1, i32::MAX - 1)),
+            (rv(-3, 5), rv(4, -6)),
+        ] {
+            for raw in 0..=Fixed::ONE.raw() {
+                let friction = Fixed::from_raw(raw);
+                assert_eq!(
+                    SoftBody::apply_friction(velocity, normal_velocity, friction),
+                    normal_velocity + (velocity - normal_velocity).scale(Fixed::ONE - friction),
+                    "{velocity:?} {normal_velocity:?} {friction:?}"
+                );
+            }
+        }
     }
 
     #[test]
