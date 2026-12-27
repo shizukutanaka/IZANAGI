@@ -1109,21 +1109,25 @@ impl SoftBody {
         // Verlet states stay equal until the next muscle sweep.
         let first = particles.start;
         let mut sources = [0u8; OFFSET_CAPACITY];
-        let mut recent = [first; 16];
+        let mut recent = [0u8; 64];
         let mut end = first;
         for (offset, i) in particles.clone().enumerate() {
             let pos = self.pos[i];
-            // High bits separate distant clusters. A slot collision can
-            // only miss reuse, since both positions must match exactly.
-            let slot = ((pos.x.raw() ^ pos.y.raw()) as u32 >> 28) as usize;
-            let j = recent[slot];
-            if i == first || pos != self.pos[j] || self.prev[i] != self.prev[j] {
-                recent[slot] = end;
+            let prev = self.prev[i];
+            // Separate distant clusters by position and coincident particles
+            // by the low bits of their previous position. A slot collision
+            // can only miss reuse: both positions must still match exactly.
+            let cluster = (pos.x.raw() ^ pos.y.raw()) as u32 >> 28;
+            let key = cluster ^ prev.x.raw() as u32 ^ prev.y.raw() as u32;
+            let slot = key as usize % recent.len();
+            let j = first + usize::from(recent[slot]);
+            if i == first || pos != self.pos[j] || prev != self.prev[j] {
+                recent[slot] = (end - first) as u8;
                 self.pos[end] = pos;
-                self.prev[end] = self.prev[i];
+                self.prev[end] = prev;
                 end += 1;
             }
-            sources[offset] = (recent[slot] - first) as u8;
+            sources[offset] = recent[slot];
         }
         let bounds = ParticleBounds::new(&self.pos[first..end]);
         let changed = self.resolve_batch::<false>(shapes, first..end, bounds);
@@ -2367,6 +2371,30 @@ mod tests {
         expected.resolve_shapes(&shapes);
         assert!(body.resolve_shared(&shapes, 0..8));
         assert_eq!(body, expected);
+    }
+
+    #[test]
+    fn shared_sweep_preserves_interleaved_velocities_at_full_capacity() {
+        let first = 300;
+        let end = first + OFFSET_CAPACITY;
+        let circle =
+            CollisionCircle::new(v(300, 0), Fixed::from_int(190), Fixed::ZERO).expect("circle");
+        for distinct in [2, 65, OFFSET_CAPACITY] {
+            let mut body = SoftBody::new(&vec![Vec2::ZERO; end + 1]);
+            // Interleave duplicates, then force slot collisions and finally
+            // exercise offset 255 with no duplicates.
+            for (i, prev) in body.prev[first..end].iter_mut().enumerate() {
+                *prev = rv(0, (i % distinct) as i32);
+            }
+            let mut expected = body.clone();
+            let (signed, normal) =
+                circle_query(circle, ContactKind::Penetration)(Vec2::ZERO).expect("penetration");
+            for i in first..end {
+                expected.resolve_contact(i, signed, normal, Fixed::ZERO);
+            }
+            assert!(body.resolve_shared(&[circle], first..end));
+            assert_eq!(body, expected, "distinct={distinct}");
+        }
     }
 
     #[test]
