@@ -1736,20 +1736,23 @@ impl RailStrip {
         if dot >= denom {
             return capsule.b;
         }
-        // Keep 32 significant bits so the scaled numerator fits i64.
-        // Truncating both terms changes dot / denom by less than
-        // 1 / (denom >> shift): dot <= denom, and each loses < 1 scaled
-        // unit. With a nonzero shift the divisor is >= 2^31 >= |d|,
-        // so the integer quotient needs at most one step of correction.
-        let shift = 32_u32.saturating_sub(denom.leading_zeros());
+        // Share one Q32 ratio. Normalizing preserves every bit of dot.
+        // Truncating the divisor inflates the ratio by < 1/divisor <= 2^-31;
+        // rounding the quotient down loses < 2^-32. Since |d| <= 2^31,
+        // either error needs at most one step of correction.
+        let shift = denom.leading_zeros();
+        let divisor = ((denom as u64) << shift) >> 32;
+        let ratio = ((dot as u64) << shift) / divisor;
         let offset = |d: i64| {
-            let q = (dot >> shift) * d.abs() / (denom >> shift);
+            // ratio <= 2^32 + 1 and |d| < 2^31 on a diagonal.
+            let q = (ratio as i64 * d) >> 32;
+            // For a negative numerator n, truncate toward zero via
+            // ceil(n / D) = floor((n - 1) / D) + 1, even at exact multiples.
+            let negative = i64::from(d < 0);
             // The exact residual lies in [-denom, 2 * denom), so its low
             // 64 bits suffice even when the individual products overflow.
-            let residual = dot
-                .wrapping_mul(d.abs())
-                .wrapping_sub(q.wrapping_mul(denom));
-            (q + i64::from(residual >= denom) - i64::from(residual < 0)) * d.signum()
+            let residual = dot.wrapping_mul(d).wrapping_sub(q.wrapping_mul(denom)) - negative;
+            q + negative + i64::from(residual >= denom) - i64::from(residual < 0)
         };
         Vec2::new(
             Fixed::from_raw((ax + offset(dx)) as i32),
@@ -3009,7 +3012,7 @@ mod tests {
     }
 
     #[test]
-    fn wide_rail_projection_corrects_both_quotient_errors_before_applying_sign() {
+    fn wide_rail_projection_corrects_both_quotient_errors() {
         // At the dot-product limit, x needs +1 for (3, 1) and -1 for
         // (MAX, 0). Increasing the y span by one requires the i128 fallback.
         for end in [rv(i32::MAX, 1), rv(i32::MAX, 2)] {
@@ -3027,6 +3030,24 @@ mod tests {
                     assert_eq!(project(pos), Some(closest_on_segment(rail, pos)));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn wide_rail_ratio_can_round_above_one_and_preserves_negative_multiples() {
+        // One raw dot unit before the end, the Q32 estimate is 2^32 + 1.
+        let x = (1 << 30) + (1 << 14) + 1;
+        for (end, pos) in [
+            (rv(x, 1), rv(x, 0)),
+            (rv(-x, -1), rv(-x, 0)),
+            (rv(-2 * 65_536_001, 2), rv(-65_536_001, 1)),
+            (rv(2, -2 * 65_536_001), rv(1, -65_536_001)),
+        ] {
+            let rail =
+                CollisionCapsule::new(Vec2::ZERO, end, Fixed::MAX, Fixed::ZERO).expect("rail");
+            let strip = RailStrip::new(rail, ContactKind::Penetration);
+            assert_eq!(strip.projection_shift(), None);
+            assert_eq!(strip.closest_wide(rail, pos), closest_on_segment(rail, pos));
         }
     }
 
